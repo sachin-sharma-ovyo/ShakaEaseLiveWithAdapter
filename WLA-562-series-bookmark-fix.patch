@@ -1,0 +1,104 @@
+diff --git a/src/repositories/content_page/BookmarkRepository.test.ts b/src/repositories/content_page/BookmarkRepository.test.ts
+index 0953e52..ea65fc1 100644
+--- a/src/repositories/content_page/BookmarkRepository.test.ts
++++ b/src/repositories/content_page/BookmarkRepository.test.ts
+@@ -67,4 +67,50 @@ describe('BookmarkRepository.fetchBookmark', () => {
+ 
+         await expect(repository.fetchBookmark('1210000117')).resolves.toBeNull();
+     });
++    it('requests explicit pages and finds an episode beyond the first page', async () => {
++        const service = {
++            fetchData: jest
++                .fn()
++                .mockResolvedValueOnce({
++                    resultCode: 'OK',
++                    resultObj: {
++                        bookmarks: Array.from({ length: 100 }, (_, id) => ({ contentId: id, startDeltaTime: 5 })),
++                    },
++                })
++                .mockResolvedValueOnce({
++                    resultCode: 'OK',
++                    resultObj: { bookmarks: [{ bookmarkSet: { contentId: 1210000128 }, startDeltaTime: 29 }] },
++                }),
++        };
++        const repository = new BookmarkRepository(service as unknown as IService);
++        await expect(repository.fetchBookmark('1210000128')).resolves.toBe(29);
++        expect(service.fetchData.mock.calls).toEqual([
++            ['/USER/BOOKMARKS?deviceId=device-1&startIndex=0&maxResults=100'],
++            ['/USER/BOOKMARKS?deviceId=device-1&startIndex=100&maxResults=100'],
++        ]);
++    });
++
++    it('terminates if the backend repeats a full page', async () => {
++        const service = {
++            fetchData: jest
++                .fn()
++                .mockResolvedValue({
++                    resultCode: 'OK',
++                    resultObj: { bookmarks: Array.from({ length: 100 }, (_, id) => ({ contentId: id })) },
++                }),
++        };
++        await expect(
++            new BookmarkRepository(service as unknown as IService).fetchBookmark('missing')
++        ).resolves.toBeNull();
++        expect(service.fetchData).toHaveBeenCalledTimes(2);
++    });
++
++    it.each([jest.fn().mockResolvedValue({ resultCode: 'KO' }), jest.fn().mockRejectedValue(new Error('offline'))])(
++        'allows playback when the bookmark request fails',
++        async (fetchData) => {
++            await expect(
++                new BookmarkRepository({ fetchData } as unknown as IService).fetchBookmark('1210000128')
++            ).resolves.toBeNull();
++        }
++    );
+ });
+diff --git a/src/repositories/content_page/BookmarkRepository.ts b/src/repositories/content_page/BookmarkRepository.ts
+index 88c8532..78c7cd0 100644
+--- a/src/repositories/content_page/BookmarkRepository.ts
++++ b/src/repositories/content_page/BookmarkRepository.ts
+@@ -24,22 +24,30 @@ interface BookmarksResultDTO {
+ export class BookmarkRepository implements IBookmarkRepository {
+     constructor(private service: IService) {}
+ 
+-    fetchBookmark(contentId: string): Promise<number | null> {
+-        const url = `/USER/BOOKMARKS?${deviceIdQuery()}`;
+-        return this.service
+-            .fetchData(url)
+-            .then((resp: AvsEnvelope<BookmarksResultDTO>) => {
++    async fetchBookmark(contentId: string): Promise<number | null> {
++        // AVS defaults to a limited bookmark list. An episode can fall outside that
++        // list even immediately after StopContent saved its position.
++        const pageSize = 100;
++        const seen = new Set<string>();
++        try {
++            for (let startIndex = 0; ; startIndex += pageSize) {
++                const url = `/USER/BOOKMARKS?${deviceIdQuery()}&startIndex=${startIndex}&maxResults=${pageSize}`;
++                const resp: AvsEnvelope<BookmarksResultDTO> = await this.service.fetchData(url);
+                 if (resp?.resultCode !== 'OK') return null;
+-                // Compare as text because page metadata and bookmark responses can use
+-                // different ID types for the same content.
+-                const wanted = String(contentId);
+-                const entry = resp.resultObj?.bookmarks?.find((bookmark) => {
++                const bookmarks = resp.resultObj?.bookmarks ?? [];
++                const entry = bookmarks.find((bookmark) => {
+                     const bookmarkedId = bookmark.bookmarkSet?.contentId ?? bookmark.contentId;
+-                    return bookmarkedId != null && String(bookmarkedId) === wanted;
++                    return bookmarkedId != null && String(bookmarkedId) === String(contentId);
+                 });
+-                const secs = entry?.startDeltaTime;
+-                return typeof secs === 'number' ? secs : null;
+-            })
+-            .catch(() => null);
++                if (entry) return typeof entry.startDeltaTime === 'number' ? entry.startDeltaTime : null;
++                if (bookmarks.length < pageSize) return null;
++                // Stop if a backend ignores pagination and repeats a full page.
++                const signature = JSON.stringify(bookmarks);
++                if (seen.has(signature)) return null;
++                seen.add(signature);
++            }
++        } catch {
++            return null;
++        }
+     }
+ }
