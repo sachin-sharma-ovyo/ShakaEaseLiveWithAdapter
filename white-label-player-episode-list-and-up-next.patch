@@ -1,0 +1,1274 @@
+diff --git a/web/README.md b/web/README.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..8ee1a3fcad582a0e3561fbabce880c0fcc091d0c
+--- /dev/null
++++ b/web/README.md
+@@ -0,0 +1,74 @@
++# Web player integration
++
++Hosts import an engine from `@white-label/player-web/shaka` or
++`@white-label/player-web/bitmovin`, its corresponding `.css` entry, and the
++shared UI package's `tokens.css` and `styles.css`.
++
++`PlayerControlsLayout` is an engine-independent entry for placing controls
++inside a positioned player surface:
++
++```tsx
++import { PlayerControlsLayout } from '@white-label/player-web/layout';
++import '@white-label/player-web/layout.css';
++
++<PlayerControlsLayout device={device} top={playerPicker} controlsHidden={controlsHidden}>
++  <Controls bridge={bridge} device={device} {...contentProps} />
++</PlayerControlsLayout>
++```
++
++The host supplies a positioned parent with an explicit size. The package owns
++control insets, internal stacking, focus styling, and episode-panel geometry.
++The optional `top` slot holds host UI. `controlsHidden` hides the controls while
++keeping their state mounted. The host still owns the outer dialog, video and
++overlay mounts, session lifecycle, fullscreen target, and application navigation.
++
++Both engine controls and the layout resolve narrow viewports below 600px to the
++mobile variant. Explicit `device="tv"` keeps TV controls at every viewport width.
++The episode list keeps native scrolling without a visible scrollbar; keyboard
++focus is shown on the thumbnail, separately from the current episode's
++`aria-current` state.
++
++For local development without committing or pushing, build in this directory
++with `npm run build`, then use `npm pack --ignore-scripts` to package the working
++tree. Give each test artifact a unique filename, copy it into the consuming
++app's vendor directory, and install it using a relative `file:` dependency.
++Record the artifact hash and working-tree provenance. This is distinct from
++the clean-commit release workflow provided by `npm run pack:web` at repo root.
++
++
++## Up Next
++
++Requires the vendored ui-react build `af0b4ef` (0.3.0). Hosts must resolve that UI
++build too: it remains an external peer, including its tokens and styles.
++
++Import `UpNextController` and `UpNextPanel` from `@white-label/player-web/up-next`
++and import `@white-label/player-web/up-next.css`. Render the panel through
++`PlayerControlsLayout`'s `overlay` prop so control auto-hiding does not hide it.
++The same controller and view are wired into the demo for both engines.
++
++The host resolves the next episode and configures `{ contentId, nextEpisode,
++leadTimeSeconds }`. The default lead time is 10 seconds; a future service value
++can be supplied without introducing an API dependency in the player. Duration
++and position come from the media bridge. The displayed count freezes on pause
++or buffering, hides during ads/live playback, and resets for a new content ID.
++Seeking outside the window hides the panel. Dismissal suppresses it for the rest
++of the current content, even after seeking back into the window.
++
++The selection callback asks the host to load the next episode and its current
++bookmark. No stream is prefetched: opening a stream can reserve/release backend
++sessions. Hosts call `finish()` on genuine media completion and keep the player
++open when it returns true (including an already pending handoff). Bookmark
++cleanup must not call `finish()`. Destroy the controller when disposing its bridge.
++
++Keyboard and remote traversal belongs to the consuming React app. The UI has
++standard card and dismiss actions, and TV card autofocus; the app implements
++D-pad containment, media-key suppression, Back/Escape, and focus restoration.
++There is no player-owned global navigation listener.
++
++Controller regression tests can be run from `web/` using the esbuild installed
++with tsup, with the generated test bundle outside the source tree:
++
++```sh
++node -e "require('esbuild').buildSync({entryPoints:['tests/UpNextController.test.ts'],bundle:true,platform:'node',format:'cjs',outfile:'/tmp/white-label-upnext-tests.cjs'})"
++node --test /tmp/white-label-upnext-tests.cjs
++```
+diff --git a/web/package.json b/web/package.json
+index bc488e1ed24ca385540ec26f94477e8498dbcfa5..2176f8c0b5715d0aa1e9c07bdd3ab9ce968ca359 100644
+--- a/web/package.json
++++ b/web/package.json
+@@ -24,7 +24,19 @@
+       "import": "./dist/easelive.mjs",
+       "require": "./dist/easelive.js"
+     },
+-    "./package.json": "./package.json"
++    "./package.json": "./package.json",
++    "./layout": {
++      "types": "./dist/layout.d.ts",
++      "import": "./dist/layout.mjs",
++      "require": "./dist/layout.js"
++    },
++    "./layout.css": "./dist/layout.css",
++    "./up-next": {
++      "types": "./dist/up-next.d.ts",
++      "import": "./dist/up-next.mjs",
++      "require": "./dist/up-next.js"
++    },
++    "./up-next.css": "./dist/up-next.css"
+   },
+   "typesVersions": {
+     "*": {
+@@ -36,6 +48,12 @@
+       ],
+       "easelive": [
+         "./dist/easelive.d.ts"
++      ],
++      "layout": [
++        "./dist/layout.d.ts"
++      ],
++      "up-next": [
++        "./dist/up-next.d.ts"
+       ]
+     }
+   },
+diff --git a/web/src/bitmovin/BitmovinControls.tsx b/web/src/bitmovin/BitmovinControls.tsx
+index 94363bb38f9ee7feb93dad9be121fcfec3da2104..ab90d5c49d377b04340913cdb6fdebf604e2db79 100644
+--- a/web/src/bitmovin/BitmovinControls.tsx
++++ b/web/src/bitmovin/BitmovinControls.tsx
+@@ -1,3 +1,5 @@
++import { usePlayerLayout } from '../controls/usePlayerLayout';
++import '../controls/PlayerControlsLayout.css';
+ import React, { useCallback, useEffect, useId, useRef, useState, type RefObject } from 'react';
+ import {
+   PlaybackControl,
+@@ -205,6 +207,7 @@ export const BitmovinControls: React.FC<BitmovinControlsProps> = ({
+   const lastVolumeRef = useRef<number>(100);
+   const enteredFullscreenRef = useRef(false);
+ 
++  const layout = usePlayerLayout(device);
+   const [isPlaying, setIsPlaying] = useState(false);
+   const [isBuffering, setIsBuffering] = useState(true);
+   const [volumePercent, setVolumePercent] = useState(100);
+@@ -377,7 +380,8 @@ export const BitmovinControls: React.FC<BitmovinControlsProps> = ({
+     <>
+     <PlaybackControl
+       className={className ? `wlp-controls ${className}` : 'wlp-controls'}
+-      device={device}
++      device={layout}
++        data-episodes-open={isEpisodesOpen || undefined}
+       onBack={onBack}
+       backwardsFocus={false}
+       onwardsFocus={false}
+@@ -452,7 +456,7 @@ export const BitmovinControls: React.FC<BitmovinControlsProps> = ({
+       episodes={episodes ?? []}
+       currentEpisodeNumber={episodeNumber}
+       currentSeasonNumber={seasonNumber}
+-      device={device}
++      device={layout}
+       labels={{ episodes: labels.episodes }}
+       onSelect={(episode) => {
+         setIsEpisodesOpen(false);
+diff --git a/web/src/content/ContentNavigation.ts b/web/src/content/ContentNavigation.ts
+index 4954de12c316ed3ea92cac5a59a1f0604b074490..bc898da626cf04dfb73b5568559c2c1ab5519928 100644
+--- a/web/src/content/ContentNavigation.ts
++++ b/web/src/content/ContentNavigation.ts
+@@ -37,8 +37,17 @@ export function createContentNavigation({
+     const base = { title: content.title ?? '', genres: content.genres };
+     if (content.type === 'movie') return base;
+     const episode = enabled ? episodes[index] : undefined;
++    const next = enabled ? episodes[index + 1] : undefined;
+     return {
+       ...base,
++      contentId: episode ? `${seasonOf(episode)}:${episode.number}` : undefined,
++      nextEpisode: next ? {
++        id: `${seasonOf(next)}:${next.number}`,
++        title: next.title,
++        seriesInfo: `${content.seriesTitle}, S: ${seasonOf(next)}, E: ${next.number}`,
++        thumbnailUrl: next.thumbnailUrl,
++        tags: content.genres,
++      } : undefined,
+       title: episode?.title ?? base.title,
+       seriesTitle: content.seriesTitle,
+       seasonNumber: (episode && seasonOf(episode)) ?? content.seasonNumber,
+diff --git a/web/src/content/PlaybackContent.ts b/web/src/content/PlaybackContent.ts
+index eb3e904832c3349085cafe360775c92edc9bfbe5..3d8d845fc6dfdc240b62b3f2edfe623e60bc51e9 100644
+--- a/web/src/content/PlaybackContent.ts
++++ b/web/src/content/PlaybackContent.ts
+@@ -1,3 +1,4 @@
++import type { UpNextEpisode } from '../upnext/UpNextController';
+ import type { ContentMetadata } from '../../../packages/shared-sdk/web/content/ContentMetadata';
+ 
+ export interface ContentEpisode {
+@@ -42,6 +43,8 @@ export type PlaybackContent = MovieContent | SeriesContent;
+ 
+ /** Metadata and host callbacks shared by every player's controls. */
+ export interface ContentControls {
++  contentId?: string;
++  nextEpisode?: UpNextEpisode;
+   title: string;
+   genres?: string[];
+   seriesTitle?: string;
+diff --git a/web/src/controls/PlayerControlsLayout.css b/web/src/controls/PlayerControlsLayout.css
+new file mode 100644
+index 0000000000000000000000000000000000000000..97243832afacb18139bec8d72f4f1cc2b1a93e31
+--- /dev/null
++++ b/web/src/controls/PlayerControlsLayout.css
+@@ -0,0 +1,84 @@
++/* Reusable controls geometry. Hosts own the outer surface and its page-level stacking. */
++.wlp-controls-layout {
++  position: absolute;
++  inset: var(--space-scale-32) var(--space-scale-48);
++  display: flex;
++  flex-direction: column;
++  gap: var(--space-scale-8);
++  pointer-events: none;
++}
++
++.wlp-controls-layout[data-device='mobile'] {
++  inset: max(var(--space-scale-16), env(safe-area-inset-top))
++    max(var(--space-scale-16), env(safe-area-inset-right))
++    max(var(--space-scale-16), env(safe-area-inset-bottom))
++    max(var(--space-scale-16), env(safe-area-inset-left));
++}
++
++/* Leave room for the three transport clusters just above the mobile breakpoint. */
++@media (min-width: 600px) and (max-width: 767px) {
++  .wlp-controls-layout[data-device='desktop'] {
++    inset-inline: var(--space-scale-24);
++  }
++}
++
++.wlp-controls .wl-playback-control__series-details {
++  max-width: calc(100% - 72px);
++}
++
++.wlp-controls-layout__top {
++  align-self: flex-start;
++  max-width: 100%;
++  pointer-events: auto;
++}
++
++.wlp-controls-layout__controls {
++  position: relative;
++  flex: 1 1 0;
++  min-height: 0;
++}
++
++.wlp-controls-layout__controls > .wlp-controls {
++  height: 100%;
++}
++
++.wlp-controls-layout[data-controls-hidden] > .wlp-controls-layout__controls {
++  visibility: hidden;
++}
++
++/* Empty overlay space must keep passing clicks through to video / interactive overlays. */
++.wlp-controls[data-overlay] {
++  pointer-events: none;
++}
++
++.wlp-controls .wl-playback-control__back,
++.wlp-controls .wl-playback-control__time-slider,
++.wlp-controls .wl-playback-control__play-pause-container,
++.wlp-controls .wl-playback-control__bottom,
++.wlp-controls .wl-playback-control__tags,
++.wlp-controls .wl-playback-control__top-actions,
++.wlp-controls .wlp-episodes {
++  pointer-events: auto;
++}
++
++/* The host's generic TV button focus must not add a second ring inside control slots. */
++[data-device='tv'] .wlp-controls.wlp-controls .wl-playback-control__slot
++  :is(button, [role='button'], [tabindex='0']):not(.wl-card):focus {
++  outline: none;
++}
++
++[data-device='tv'] .wlp-controls .wl-playback-control__focus-ring {
++  border-width: var(--size-border-sm);
++  box-shadow: 0 0 0 var(--focus-ring-width) var(--focus-ring);
++}
++
++[data-device='tv'] .wlp-controls.wlp-controls .wl-video-settings__panel
++  :is(button, [role='button'], [tabindex='0']):not(.wl-card):focus {
++  outline: var(--focus-ring-width) solid var(--focus-ring);
++  outline-offset: calc(-1 * var(--focus-ring-width));
++}
++
++[data-device='tv'] .wlp-controls.wlp-controls .wl-playback-control__slot.wl-playback-control__slot[data-panel-focus]
++  > .wl-playback-control__focus-ring {
++  display: none;
++}
+diff --git a/web/src/controls/PlayerControlsLayout.tsx b/web/src/controls/PlayerControlsLayout.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..7eb721c42a9f2849b08d8b2e490f587433ef671a
+--- /dev/null
++++ b/web/src/controls/PlayerControlsLayout.tsx
+@@ -0,0 +1,25 @@
++import React, { type ReactNode } from 'react';
++import { usePlayerLayout } from './usePlayerLayout';
++import './PlayerControlsLayout.css';
++
++export interface PlayerControlsLayoutProps {
++  children: ReactNode;
++  /** Host-owned UI, such as a development player picker. */
++  top?: ReactNode;
++  /** Transient player UI that stays visible independently of control auto-hiding. */
++  overlay?: ReactNode;
++  device?: 'desktop' | 'tv';
++  controlsHidden?: boolean;
++}
++
++/** Positions controls inside a host's positioned player surface, without owning playback. */
++export function PlayerControlsLayout({ children, top, overlay, device = 'desktop', controlsHidden = false }: PlayerControlsLayoutProps) {
++  const layout = usePlayerLayout(device);
++  return (
++    <div className="wlp-controls-layout" data-device={layout} data-controls-hidden={controlsHidden || undefined}>
++      {top && <div className="wlp-controls-layout__top">{top}</div>}
++      <div className="wlp-controls-layout__controls">{children}</div>
++      {overlay}
++    </div>
++  );
++}
+diff --git a/web/src/controls/usePlayerLayout.ts b/web/src/controls/usePlayerLayout.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..214f1ac3b3d47fa870e6ac235cee3c7762b6fbca
+--- /dev/null
++++ b/web/src/controls/usePlayerLayout.ts
+@@ -0,0 +1,17 @@
++import { useEffect, useState } from 'react';
++
++/** One responsive boundary for the controls and their menus; TV remains explicit. */
++export function usePlayerLayout(device: 'desktop' | 'tv' = 'desktop') {
++  const [mobile, setMobile] = useState(() =>
++    typeof window !== 'undefined' && window.matchMedia?.('(max-width: 599px)').matches === true,
++  );
++  useEffect(() => {
++    if (typeof window.matchMedia !== 'function') return;
++    const query = window.matchMedia('(max-width: 599px)');
++    const update = () => setMobile(query.matches);
++    update();
++    query.addEventListener('change', update);
++    return () => query.removeEventListener('change', update);
++  }, []);
++  return device === 'tv' ? 'tv' : mobile ? 'mobile' : 'desktop';
++}
+diff --git a/web/src/demo/mountDemoUpNext.tsx b/web/src/demo/mountDemoUpNext.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..6c8b4e55e97b350a74f8bd64dd3d2a1b142777dc
+--- /dev/null
++++ b/web/src/demo/mountDemoUpNext.tsx
+@@ -0,0 +1,59 @@
++import React from "react";
++import { createRoot } from "react-dom/client";
++import { PlayerControlsLayout } from "../controls/PlayerControlsLayout";
++import {
++  UpNextController,
++  type UpNextEpisode,
++  type UpNextState,
++} from "../upnext/UpNextController";
++import { UpNextPanel } from "../upnext/UpNextPanel";
++import type { IPlaybackBridge } from "../player/PlaybackBridge";
++
++/** Demo orchestration uses the same controller/view as external packaged hosts. */
++export function mountDemoUpNext(
++  wrapper: HTMLElement,
++  bridge: IPlaybackBridge,
++  onSelect: (reason: "select" | "ended") => void,
++) {
++  const layer = document.createElement("div");
++  wrapper.appendChild(layer);
++  const root = createRoot(layer);
++  let disposed = false;
++  const render = (state: UpNextState | null) => {
++    if (disposed) return;
++    if (state) {
++      wrapper
++        .querySelectorAll<HTMLElement>(
++          '.wl-video-settings[data-collapsed="false"] .wl-video-settings__trigger',
++        )
++        .forEach((trigger) => trigger.click());
++    }
++    root.render(
++      state ? (
++        <PlayerControlsLayout
++          overlay={
++            <UpNextPanel
++              state={state}
++              onSelect={() => controller.select()}
++              onDismiss={() => controller.dismiss()}
++            />
++          }
++        >
++          {null}
++        </PlayerControlsLayout>
++      ) : null,
++    );
++  };
++  const controller = new UpNextController(bridge, render, onSelect);
++  return {
++    configure: (contentId: string, nextEpisode?: UpNextEpisode) =>
++      controller.configure({ contentId, nextEpisode }),
++    finish: () => controller.finish(),
++    destroy() {
++      disposed = true;
++      controller.destroy();
++      root.unmount();
++      layer.remove();
++    },
++  };
++}
+diff --git a/web/src/demo/runDemo.ts b/web/src/demo/runDemo.ts
+index 4beb28775c2fe4755af871aa19150d2e7e2c0251..892e8a2ac3ae7a1b53745ebb30cc0174ecc44f77 100644
+--- a/web/src/demo/runDemo.ts
++++ b/web/src/demo/runDemo.ts
+@@ -1,3 +1,4 @@
++import { mountDemoUpNext } from './mountDemoUpNext';
+ import { EaseLiveComponent } from '../../../packages/shared-sdk/web/easelive';
+ import { createContentNavigation } from '../content/ContentNavigation';
+ import { ContentPlaybackSession } from '../player/ContentPlaybackSession';
+@@ -37,19 +38,27 @@ export async function runDemo(
+       if (state.seasonNumber != null) url.searchParams.set('season', String(state.seasonNumber));
+       url.searchParams.delete('start');
+       window.history.replaceState(window.history.state, '', url);
++      upNext.configure(state.contentId ?? '', options.autoplayNext ? state.nextEpisode : undefined);
+       adapter.updateControls(state);
+       void session.restart()
+         .then((completed) => { if (completed) setStatus('Player ready'); })
+         .catch((error: unknown) => setStatus(errorMessage(error, 'Could not start the episode.')));
+     },
+   });
+-  adapter.updateControls(navigation.getState());
++  const upNext = mountDemoUpNext(wrapper, adapter.bridge, (reason) => {
++    if (reason === 'select') navigation.getState().onNext?.();
++    else void session.onContentEnded(() => navigation.getState().onNext?.())
++      .catch((error: unknown) => setStatus(errorMessage(error, 'Could not start the next episode.')));
++  });
++  const initial = navigation.getState();
++  upNext.configure(initial.contentId ?? '', options.autoplayNext ? initial.nextEpisode : undefined);
++  adapter.updateControls(initial);
+ 
+   const unsubscribeEnded = adapter.bridge.onEnded(() => {
+     if (!session.isActive || adapter.getPlayer()?.isLive()) return;
+     setStatus('Playback ended');
+-    void session.onContentEnded(options.autoplayNext
+-      ? () => navigation.getState().onNext?.() : undefined)
++    if (upNext.finish()) return;
++    void session.onContentEnded()
+       .catch((error: unknown) => setStatus(errorMessage(error, 'Could not finish the episode.')));
+   });
+   let overlay: EaseLiveComponent | null = null;
+@@ -59,6 +68,7 @@ export async function runDemo(
+     window.removeEventListener('pagehide', onPageHide);
+     session.dispose();
+     unsubscribeEnded();
++    upNext.destroy();
+     void (async () => {
+       try { await overlay?.destroy(); }
+       finally { await adapter.destroy(); }
+diff --git a/web/src/episodes/EpisodesPanel.css b/web/src/episodes/EpisodesPanel.css
+index 97f5f3e26a5c432ab85fd36e4a32dc464c7a6a91..62abbb8f1c35d9fe74128272056109355307ab5a 100644
+--- a/web/src/episodes/EpisodesPanel.css
++++ b/web/src/episodes/EpisodesPanel.css
+@@ -1,4 +1,15 @@
+-/* The Episodes panel renders in VideoSettings' panel slot; drop the built-in flat list and its width cap. */
++/* Keep the standard VideoSettings host so keyboard / TV navigation can find its trigger. */
++.wlp-controls[data-device='desktop'] .wl-playback-control__slot:has(> [data-wlp-episodes][data-collapsed='false']),
++.wlp-controls[data-device='desktop'] .wl-video-settings[data-wlp-episodes][data-collapsed='false'] {
++  position: static;
++}
++
++/* Focus belongs to the open panel's rows, rather than its trigger's surrounding slot. */
++.wlp-controls[data-device][data-episodes-open] .wl-playback-control__slot:has(> [data-wlp-episodes][data-collapsed='false'])
++  > .wl-playback-control__focus-ring {
++  display: none;
++}
++
+ .wlp-controls .wl-video-settings[data-wlp-episodes] .wl-video-settings__panel {
+   width: auto;
+ }
+@@ -12,32 +23,74 @@
+   display: flex;
+   flex-direction: column;
+   gap: var(--space-scale-8);
++  width: 358px;
++  max-width: calc(100vw - 2 * var(--space-scale-16));
+   height: 330px;
+-  padding: var(--space-scale-8);
++  max-height: calc(100dvh - 160px);
++  padding: var(--space-scale-12, 12px);
+   background: var(--surface-subtle);
+   border-radius: var(--radius-md);
+   color: var(--text-primary);
++  pointer-events: auto;
+ }
+ 
+ .wlp-episodes[data-layout='mobile'] {
+   position: absolute;
+-  right: 0;
+-  bottom: 72px;
++  inset-inline: 0;
++  bottom: 48px;
+   z-index: 10;
+-  width: min(325px, 100%);
+-  height: min(330px, calc(100% - 72px - var(--space-scale-8)));
++  width: 100%;
++  max-width: none;
++  height: min(360px, calc(100% - 128px));
++  max-height: none;
++  padding: var(--space-scale-8);
+ }
+ 
+-.wlp-episodes[data-layout='desktop'] {
+-  width: 358px;
+-  padding: var(--space-scale-12, 12px);
++/* Anchor the transport to the same control surface as the panel while it is open.
++   Its usual position in the flexible top region can fall behind a tall episode card. */
++.wlp-controls[data-device='mobile'][data-episodes-open] .wl-playback-control__top-container {
++  position: static;
++}
++
++.wlp-controls[data-device='mobile'][data-episodes-open] .wl-playback-control__play-pause-container {
++  top: auto;
++  bottom: calc(48px + min(360px, calc(100% - 128px)) + 24px);
++  transform: translateX(-50%);
++}
++
++/* Match the reference layering; overlaid labels do not intercept card selections. */
++.wlp-controls[data-device='mobile'] .wl-playback-control__details {
++  position: relative;
++  z-index: 11;
++  pointer-events: none;
++}
++
++.wlp-controls[data-device='mobile'] .wl-playback-control__time-slider {
++  position: relative;
++  z-index: 11;
+ }
+ 
+ .wlp-episodes__heading {
+   margin: 0;
+-  font-weight: 500;
+-  font-size: 16px;
+-  line-height: 24px;
++  font-weight: var(--typography-weight-medium);
++  font-size: var(--typography-size-md);
++  line-height: var(--typography-line-height-md);
++}
++
++/* Focus is distinct from the committed season. Box shadows remain visible even
++   inside a PlaybackControl slot that suppresses descendant focus outlines. */
++.wlp-controls .wlp-episodes .wl-select:focus {
++  border-radius: var(--radius-md);
++  box-shadow: inset 0 0 0 var(--focus-ring-width, 2px) var(--focus-ring);
++}
++
++.wlp-controls .wlp-episodes .wlp-episodes__season-option:focus {
++  background: var(--surface-elevated, var(--surface-subtle));
++  box-shadow: inset 0 0 0 var(--focus-ring-width, 2px) var(--focus-ring);
++}
++
++.wlp-controls .wlp-episodes .wlp-episodes__season-option[data-selected]:focus {
++  background: var(--surface-selected);
+ }
+ 
+ .wlp-episodes__list {
+@@ -48,37 +101,62 @@
+   min-height: 0;
+   padding: 2px;
+   overflow-y: auto;
+-  scrollbar-width: thin;
+-  scrollbar-color: var(--border-default) transparent;
++  overscroll-behavior: contain;
++  scrollbar-width: none;
++}
++
++.wlp-episodes__list::-webkit-scrollbar {
++  display: none;
+ }
+ 
+ .wlp-episodes__item {
+   flex-shrink: 0;
+   cursor: pointer;
++  border-radius: var(--radius-md);
+ }
+ 
+-/* The lists sit in a scroller, so the cards size to their content instead of the lib's `height: 100%`. */
+ .wlp-episodes .wlp-episodes__item[data-layout='list'] {
+   height: auto;
+ }
+ 
+-/* Figma desktop thumbnail is 118px wide; the lib default (273px) is for page-level lists. */
+ .wlp-episodes .wlp-episodes__item[data-layout='list'] .wl-card__media {
+   width: 118px;
+ }
+ 
++/* Compact in-player rows use body typography, rather than page-level card headings. */
++.wlp-controls .wlp-episodes .wl-card[data-layout='list'] .wl-card__title {
++  font-size: var(--typography-size-md);
++  line-height: var(--typography-line-height-md);
++  font-weight: var(--typography-weight-medium);
++}
++
+ .wlp-episodes .wlp-episodes__item[data-layout='landscape'] {
+   height: auto;
+-  aspect-ratio: 309 / 150;
++  aspect-ratio: 16 / 9;
+ }
+ 
+-/* Card always renders a percentage label; the design shows the bar only. */
++/* Card always renders a percentage label; the design shows only the progress bar. */
+ .wlp-episodes .wl-progress__label {
+   display: none;
+ }
+ 
+-.wlp-episodes__item:focus-visible,
+-.wlp-episodes__item[aria-current='true'] {
+-  outline: var(--focus-ring-width, 2px) solid var(--focus-ring);
+-  outline-offset: var(--focus-ring-offset, 2px);
++/* Selection is conveyed by aria-current; only keyboard focus gets an extra indicator.
++   Draw it on the rounded media, never around the complete thumbnail + text row. */
++.wlp-controls .wlp-episodes__item:focus-visible {
++  outline: none;
++}
++
++.wlp-controls .wlp-episodes__item:focus-visible .wl-card__media {
++  border-color: var(--focus-ring);
++  box-shadow: inset 0 0 0 var(--focus-ring-width, 2px) var(--focus-ring);
++}
++
++@media (max-height: 480px) {
++  .wlp-episodes[data-layout='mobile'] {
++    height: calc(100% - 176px);
++  }
++
++  .wlp-controls[data-device='mobile'][data-episodes-open] .wl-playback-control__play-pause-container {
++    bottom: calc(100% - 104px);
++  }
+ }
+diff --git a/web/src/episodes/EpisodesPanel.tsx b/web/src/episodes/EpisodesPanel.tsx
+index 16df4a4364d5008cf2d0b06c54bbc8aa87dc13dd..6b6da7090fa72458ca64416b9bb7a2b84751ba5b 100644
+--- a/web/src/episodes/EpisodesPanel.tsx
++++ b/web/src/episodes/EpisodesPanel.tsx
+@@ -24,27 +24,9 @@ export const DEFAULT_EPISODES_LABELS: EpisodesPanelLabels = {
+   season: (season) => `Season ${season}`,
+ };
+ 
+-/** Figma has no breakpoint for the Mobile variant; below this width the panel switches to it. */
+-const MOBILE_QUERY = '(max-width: 599px)';
+-
+-/** Marks the episodes VideoSettings root so the panel can find the host it renders into. */
++/** Marks the episodes VideoSettings root so the panel can find its own trigger. */
+ export const EPISODES_HOST_ATTRIBUTE = 'data-wlp-episodes';
+ 
+-function useIsMobileWidth(): boolean {
+-  const [matches, setMatches] = useState(
+-    () => typeof window.matchMedia === 'function' && window.matchMedia(MOBILE_QUERY).matches,
+-  );
+-  useEffect(() => {
+-    if (typeof window.matchMedia !== 'function') return undefined;
+-    const query = window.matchMedia(MOBILE_QUERY);
+-    const update = () => setMatches(query.matches);
+-    update();
+-    query.addEventListener('change', update);
+-    return () => query.removeEventListener('change', update);
+-  }, []);
+-  return matches;
+-}
+-
+ /**
+  * Desktop renders in `VideoSettings`' panel slot and inherits its position above the trigger.
+  * Mobile renders in the control bar itself, because the trigger is not at the player's right edge
+@@ -68,7 +50,7 @@ export interface EpisodesPanelProps {
+   episodes: EpisodeListItem[];
+   currentEpisodeNumber?: number;
+   currentSeasonNumber?: number;
+-  device?: 'tv' | 'desktop';
++  device?: 'tv' | 'desktop' | 'mobile';
+   labels?: Partial<EpisodesPanelLabels>;
+   onSelect: (episode: EpisodeListItem) => void;
+   onClose: () => void;
+@@ -78,11 +60,12 @@ export const EpisodesPanel: React.FC<EpisodesPanelProps> = ({
+   hostId, open, episodes, currentEpisodeNumber, currentSeasonNumber = 1,
+   device = 'desktop', labels: overrides, onSelect, onClose,
+ }) => {
+-  const isMobile = useIsMobileWidth() && device !== 'tv';
++  const isMobile = device === 'mobile';
+   const host = usePanelHost(hostId, open, isMobile);
+   if (!open || !host) return null;
+   return createPortal(
+     <EpisodesPanelContent
++      hostId={hostId}
+       isMobile={isMobile}
+       episodes={episodes}
+       currentEpisodeNumber={currentEpisodeNumber}
+@@ -96,17 +79,19 @@ export const EpisodesPanel: React.FC<EpisodesPanelProps> = ({
+ };
+ 
+ interface ContentProps extends Omit<EpisodesPanelProps, 'hostId' | 'open' | 'labels' | 'currentSeasonNumber' | 'device'> {
++  hostId: string;
+   isMobile: boolean;
+   currentSeasonNumber: number;
+   labels: EpisodesPanelLabels;
+ }
+ 
+ function EpisodesPanelContent({
+-  isMobile, episodes, currentEpisodeNumber, currentSeasonNumber, labels, onSelect, onClose,
++  hostId, isMobile, episodes, currentEpisodeNumber, currentSeasonNumber, labels, onSelect, onClose,
+ }: ContentProps) {
+   const rootRef = useRef<HTMLDivElement>(null);
+   const [selectedSeason, setSelectedSeason] = useState(currentSeasonNumber);
+   const [seasonMenuOpen, setSeasonMenuOpen] = useState(false);
++  const [seasonSelection, setSeasonSelection] = useState(0);
+ 
+   const seasons = useMemo(() => {
+     const found = new Set(episodes.map((episode) => episode.season ?? currentSeasonNumber));
+@@ -119,17 +104,34 @@ function EpisodesPanelContent({
+   // Opening the panel moves focus to the season Select, as the design specifies.
+   useEffect(() => { rootRef.current?.querySelector<HTMLElement>('.wl-select')?.focus(); }, []);
+ 
++  // A selection can replace all rows, including reselecting the same season. Focus only
++  // after React commits the new list; the host continues to own directional navigation.
++  useLayoutEffect(() => {
++    if (seasonSelection === 0) return;
++    const root = rootRef.current;
++    const target = root?.querySelector<HTMLElement>('.wlp-episodes__item')
++      ?? root?.querySelector<HTMLElement>('.wl-select');
++    target?.focus();
++  }, [seasonSelection]);
++
+   return (
+     <div
+       ref={rootRef}
+       className="wlp-episodes"
++      data-wlp-episodes-trigger={hostId}
+       data-layout={isMobile ? 'mobile' : 'desktop'}
+       role="dialog"
+       aria-label={labels.episodes}
+       onKeyDown={(event) => {
+-        if (event.key !== 'Escape' || seasonMenuOpen) return;
++        if (event.key !== 'Escape') return;
++        event.preventDefault();
+         event.stopPropagation();
+-        onClose();
++        if (seasonMenuOpen) {
++          setSeasonMenuOpen(false);
++          rootRef.current?.querySelector<HTMLElement>('.wl-select')?.focus();
++        } else {
++          onClose();
++        }
+       }}
+     >
+       <p className="wlp-episodes__heading">{labels.episodes}</p>
+@@ -142,9 +144,19 @@ function EpisodesPanelContent({
+         {seasons.map((season) => (
+           <MenuItem
+             key={season}
++            className="wlp-episodes__season-option"
++            role="option"
++            aria-selected={season === selectedSeason}
++            aria-checked={undefined}
+             label={labels.season(season)}
+             selected={season === selectedSeason}
+-            onClick={() => { setSelectedSeason(season); setSeasonMenuOpen(false); }}
++            onClick={(event) => {
++              // Select must not toggle again or restore focus over the new episodes.
++              event.stopPropagation();
++              setSelectedSeason(season);
++              setSeasonMenuOpen(false);
++              setSeasonSelection((selection) => selection + 1);
++            }}
+           />
+         ))}
+       </Select>
+diff --git a/web/src/shaka/ShakaControls.tsx b/web/src/shaka/ShakaControls.tsx
+index 96cb94fa3ae43e57c6e0b239d3a14194b4bccc88..8400198596bb54dcffb6b42e4a2bda08176e16d6 100644
+--- a/web/src/shaka/ShakaControls.tsx
++++ b/web/src/shaka/ShakaControls.tsx
+@@ -1,3 +1,5 @@
++import { usePlayerLayout } from '../controls/usePlayerLayout';
++import '../controls/PlayerControlsLayout.css';
+ import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
+ import {
+   PlaybackControl,
+@@ -181,6 +183,7 @@ export const ShakaControls: React.FC<ShakaControlsProps> = ({
+   labels: translations, fullscreenTarget, className,
+ }) => {
+   const labels = { ...LABELS, ...translations };
++  const layout = usePlayerLayout(device);
+   const [playing, setPlaying] = useState(false);
+   const [buffering, setBuffering] = useState(true);
+   const [time, setTime] = useState<IPlaybackTime>(EMPTY_TIME);
+@@ -324,7 +327,8 @@ export const ShakaControls: React.FC<ShakaControlsProps> = ({
+     <div className="shaka-controls" ref={rootRef} hidden={adActive} data-ad-active={adActive || undefined}>
+       <PlaybackControl
+         className={className ? `wlp-controls ${className}` : 'wlp-controls'}
+-        device={device}
++        device={layout}
++        data-episodes-open={episodesOpen || undefined}
+         onBack={adActive ? undefined : onBack}
+         backwardsFocus={false}
+         onwardsFocus={false}
+@@ -390,7 +394,7 @@ export const ShakaControls: React.FC<ShakaControlsProps> = ({
+         episodes={episodes}
+         currentEpisodeNumber={episodeNumber}
+         currentSeasonNumber={seasonNumber}
+-        device={device}
++        device={layout}
+         labels={{ episodes: labels.episodes }}
+         onSelect={(episode) => {
+           setEpisodesOpen(false);
+diff --git a/web/src/upnext/UpNextController.ts b/web/src/upnext/UpNextController.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..54cebd0710e684b08b860fb8845eb8c18b37d67d
+--- /dev/null
++++ b/web/src/upnext/UpNextController.ts
+@@ -0,0 +1,175 @@
++import type {
++  IPlaybackBridge,
++  IPlaybackTime,
++  Unsubscribe,
++} from "../player/PlaybackBridge";
++import type { AdBreakState } from "../ads/AdvertisingState";
++
++/** Host-resolved metadata; the player never fetches a stream or episode API. */
++export interface UpNextEpisode {
++  id: string;
++  title: string;
++  seriesInfo?: string;
++  thumbnailUrl?: string;
++  tags?: string[];
++}
++
++export interface UpNextState {
++  episode: UpNextEpisode;
++  secondsRemaining: number;
++}
++
++export interface UpNextOptions {
++  contentId: string;
++  nextEpisode?: UpNextEpisode;
++  /** Seconds before the end; a future host/API value can replace the default 10. */
++  leadTimeSeconds?: number;
++}
++
++type Bridge = IPlaybackBridge & {
++  onAdStateChange?: (callback: (state: AdBreakState) => void) => Unsubscribe;
++};
++
++/** Media-time countdown shared by packaged hosts and the demo. No wall-clock timer. */
++export class UpNextController {
++  private options: UpNextOptions = { contentId: "" };
++  private time: IPlaybackTime | null = null;
++  private playing = false;
++  private buffering = true;
++  private advertising = false;
++  private dismissed = false;
++  private advancing = false;
++  private disposed = false;
++  private state: UpNextState | null = null;
++  private readonly unsubscribe: Unsubscribe[];
++
++  constructor(
++    bridge: Bridge,
++    private readonly onChange: (state: UpNextState | null) => void,
++    private readonly onSelect: (reason: "select" | "ended") => void,
++  ) {
++    this.unsubscribe = [
++      bridge.onTimeUpdate((time) => {
++        this.time = time;
++        this.update();
++      }),
++      bridge.onPlayStateChange((playing) => {
++        this.playing = playing;
++        this.update();
++      }),
++      bridge.onBufferingChange((buffering) => {
++        this.buffering = buffering;
++        this.update();
++      }),
++    ];
++    const adSubscription = bridge.onAdStateChange?.((state) => {
++      this.advertising = state.active;
++      this.update();
++    });
++    if (adSubscription) this.unsubscribe.push(adSubscription);
++  }
++
++  configure(options: UpNextOptions): void {
++    if (this.disposed) return;
++    if (options.contentId !== this.options.contentId) {
++      this.dismissed = false;
++      this.advancing = false;
++      // A demo can reuse one bridge; old end-of-episode time must not arm the new item.
++      this.time = null;
++      this.publish(null);
++    }
++    this.options = options;
++    this.update();
++  }
++
++  private publish(state: UpNextState | null): void {
++    if (this.disposed) return;
++    if (
++      state?.episode === this.state?.episode &&
++      state?.secondsRemaining === this.state?.secondsRemaining
++    )
++      return;
++    this.state = state;
++    this.onChange(state);
++  }
++
++  private update(): void {
++    if (this.disposed) return;
++    const { nextEpisode, leadTimeSeconds = 10 } = this.options;
++    const time = this.time;
++    if (
++      !nextEpisode ||
++      this.dismissed ||
++      this.advancing ||
++      this.advertising ||
++      !time ||
++      time.isLive ||
++      !Number.isFinite(time.duration) ||
++      !Number.isFinite(time.currentTime) ||
++      time.duration <= 0 ||
++      !Number.isFinite(leadTimeSeconds) ||
++      leadTimeSeconds <= 0
++    ) {
++      this.publish(null);
++      return;
++    }
++    const remaining = time.duration - time.currentTime;
++    if (remaining > leadTimeSeconds) {
++      this.publish(null);
++      return;
++    }
++    // Keep the displayed count frozen while media is paused or buffering.
++    if (!this.playing || this.buffering) return;
++    // Zero time alone can precede an engine's postroll/end gate. The host calls
++    // finish() only after genuine content completion; manual card activation is immediate.
++    this.publish({
++      episode: nextEpisode,
++      secondsRemaining: Math.max(0, Math.ceil(remaining)),
++    });
++  }
++
++  private advance(reason: "select" | "ended" = "ended"): boolean {
++    if (
++      this.disposed ||
++      this.dismissed ||
++      !this.options.nextEpisode ||
++      this.advertising
++    )
++      return false;
++    if (this.advancing) return true;
++    this.advancing = true;
++    this.publish(null);
++    this.onSelect(reason);
++    return true;
++  }
++
++  /** Card click / Enter / OK. Host resolves the stream and its latest bookmark. */
++  select(): boolean {
++    return this.state !== null && this.advance("select");
++  }
++
++  /** Suppress auto-play for this content, including later seeks into the final seconds. */
++  dismiss(): void {
++    if (this.disposed || this.advancing) return;
++    this.dismissed = true;
++    this.publish(null);
++  }
++
++  /** Called only for genuine media completion, never for bookmark cleanup. */
++  finish(): boolean {
++    if (this.advancing) return !this.disposed;
++    const time = this.time;
++    return (
++      !!time &&
++      !time.isLive &&
++      Number.isFinite(time.duration) &&
++      time.duration > 0 &&
++      this.advance()
++    );
++  }
++
++  destroy(): void {
++    this.disposed = true;
++    this.unsubscribe.forEach((unsubscribe) => unsubscribe());
++  }
++}
+diff --git a/web/src/upnext/UpNextPanel.css b/web/src/upnext/UpNextPanel.css
+new file mode 100644
+index 0000000000000000000000000000000000000000..cfe03debc9b0b59708bebfb6f96d5c39d81f11b1
+--- /dev/null
++++ b/web/src/upnext/UpNextPanel.css
+@@ -0,0 +1,30 @@
++.wlp-up-next {
++  position: absolute;
++  right: 0;
++  bottom: 80px;
++  z-index: 20;
++  width: 412px;
++  max-width: 100%;
++  pointer-events: auto;
++}
++
++.wlp-up-next[data-device="mobile"] {
++  bottom: 64px;
++}
++
++/* The card's buffering icon is display-only; it must never become a third target. */
++.wlp-up-next .wl-card__slot {
++  pointer-events: none;
++}
++
++@media (max-height: 400px) {
++  .wlp-up-next {
++    bottom: 56px;
++  }
++}
++
++/* Up Next tags are compact metadata; page-card defaults stretch them to the row. */
++.wlp-up-next .wl-card__tags .wl-tag {
++  flex: 0 0 auto;
++  max-width: 100%;
++}
+diff --git a/web/src/upnext/UpNextPanel.tsx b/web/src/upnext/UpNextPanel.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..8ae6ad355f1d5d32ba97bb7f3c9ea1b00891e352
+--- /dev/null
++++ b/web/src/upnext/UpNextPanel.tsx
+@@ -0,0 +1,38 @@
++import React from "react";
++import { Tag, UpNext } from "@white-label/ui-react";
++import { usePlayerLayout } from "../controls/usePlayerLayout";
++import type { UpNextState } from "./UpNextController";
++import "./UpNextPanel.css";
++
++export interface UpNextPanelProps {
++  state: UpNextState;
++  device?: "desktop" | "tv";
++  onSelect: () => void;
++  onDismiss: () => void;
++  countdownLabel?: string;
++  dismissLabel?: string;
++}
++
++/** Positions the shared UI organism; directional/remote input belongs to the host. */
++export function UpNextPanel({
++  state,
++  device = "desktop",
++  ...actions
++}: UpNextPanelProps) {
++  const layout = usePlayerLayout(device);
++  const { episode, secondsRemaining } = state;
++  return (
++    <UpNext
++      {...actions}
++      className="wlp-up-next"
++      device={layout}
++      secondsRemaining={secondsRemaining}
++      episodeTitle={episode.title}
++      seriesInfo={episode.seriesInfo}
++      src={episode.thumbnailUrl}
++      tags={episode.tags?.slice(0, 3).map((label) => (
++        <Tag key={label} variant="outlined" label={label} />
++      ))}
++    />
++  );
++}
+diff --git a/web/src/upnext/index.ts b/web/src/upnext/index.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..586d668d42558d62240add15cfff8414040b17ea
+--- /dev/null
++++ b/web/src/upnext/index.ts
+@@ -0,0 +1,8 @@
++export { UpNextController } from "./UpNextController";
++export type {
++  UpNextEpisode,
++  UpNextState,
++  UpNextOptions,
++} from "./UpNextController";
++export { UpNextPanel } from "./UpNextPanel";
++export type { UpNextPanelProps } from "./UpNextPanel";
+diff --git a/web/tests/UpNextController.test.ts b/web/tests/UpNextController.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..7c8f8506264836802567ec3a6b7fef178c9d14f2
+--- /dev/null
++++ b/web/tests/UpNextController.test.ts
+@@ -0,0 +1,176 @@
++import { test } from "node:test";
++import assert from "node:assert/strict";
++import {
++  UpNextController,
++  type UpNextState,
++} from "../src/upnext/UpNextController";
++import type {
++  IPlaybackBridge,
++  IPlaybackTime,
++} from "../src/player/PlaybackBridge";
++
++function fixture() {
++  const times = new Set<(time: IPlaybackTime) => void>();
++  const plays = new Set<(playing: boolean) => void>();
++  const buffers = new Set<(buffering: boolean) => void>();
++  const ads = new Set<(state: { active: boolean }) => void>();
++  const subscribe = <T>(set: Set<T>, cb: T) => {
++    set.add(cb);
++    return () => {
++      set.delete(cb);
++    };
++  };
++  const bridge = {
++    onTimeUpdate: (cb: (time: IPlaybackTime) => void) => subscribe(times, cb),
++    onPlayStateChange: (cb: (playing: boolean) => void) => subscribe(plays, cb),
++    onBufferingChange: (cb: (buffering: boolean) => void) =>
++      subscribe(buffers, cb),
++    onAdStateChange: (cb: (state: { active: boolean }) => void) =>
++      subscribe(ads, cb),
++  } as unknown as IPlaybackBridge;
++  let state: UpNextState | null = null;
++  const selections: string[] = [];
++  const controller = new UpNextController(
++    bridge,
++    (next) => {
++      state = next;
++    },
++    (reason) => selections.push(reason),
++  );
++  const episode = { id: "two", title: "Episode Two" };
++  const configure = (
++    contentId = "one",
++    nextEpisode: typeof episode | undefined = episode,
++    leadTimeSeconds = 10,
++  ) => controller.configure({ contentId, nextEpisode, leadTimeSeconds });
++  configure();
++  plays.forEach((cb) => cb(true));
++  buffers.forEach((cb) => cb(false));
++  return {
++    controller,
++    configure,
++    selections,
++    state: () => state,
++    tick: (currentTime: number, duration = 100, isLive = false) =>
++      times.forEach((cb) =>
++        cb({ currentTime, duration, isLive, positionPercent: currentTime }),
++      ),
++    play: (value: boolean) => plays.forEach((cb) => cb(value)),
++    buffer: (value: boolean) => buffers.forEach((cb) => cb(value)),
++    ad: (active: boolean) => ads.forEach((cb) => cb({ active })),
++    subscriptions: () => times.size + plays.size + buffers.size + ads.size,
++  };
++}
++
++test("shows at ten seconds and selects once at zero, including a duplicate ended event", () => {
++  const f = fixture();
++  f.tick(89);
++  assert.equal(f.state(), null);
++  f.tick(90);
++  assert.equal(f.state()?.secondsRemaining, 10);
++  f.tick(95.2);
++  assert.equal(f.state()?.secondsRemaining, 5);
++  f.tick(100);
++  assert.deepEqual(f.selections, []);
++  assert.equal(f.state()?.secondsRemaining, 0);
++  assert.equal(f.controller.finish(), true);
++  f.tick(100);
++  assert.equal(f.selections.length, 1);
++});
++test("freezes on pause and buffering without a wall-clock timer", () => {
++  const f = fixture();
++  f.tick(90);
++  f.play(false);
++  f.tick(93);
++  assert.equal(f.state()?.secondsRemaining, 10);
++  f.play(true);
++  assert.equal(f.state()?.secondsRemaining, 7);
++  f.buffer(true);
++  f.tick(96);
++  assert.equal(f.state()?.secondsRemaining, 7);
++  f.buffer(false);
++  assert.equal(f.state()?.secondsRemaining, 4);
++});
++test("card selection starts immediately exactly once", () => {
++  const f = fixture();
++  f.tick(90);
++  assert.equal(f.controller.select(), true);
++  assert.equal(f.controller.select(), false);
++  f.controller.finish();
++  assert.deepEqual(f.selections, ["select"]);
++});
++test("credits dismissal cancels end auto-play and remains dismissed after seeking", () => {
++  const f = fixture();
++  f.tick(90);
++  f.controller.dismiss();
++  f.tick(20);
++  f.tick(98);
++  assert.equal(f.state(), null);
++  assert.equal(f.controller.finish(), false);
++  assert.deepEqual(f.selections, []);
++});
++test("seeking out hides the prompt; reentering rearms it unless dismissed", () => {
++  const f = fixture();
++  f.tick(90);
++  f.play(false);
++  f.tick(30);
++  assert.equal(f.state(), null);
++  f.play(true);
++  f.tick(95);
++  assert.equal(f.state()?.secondsRemaining, 5);
++});
++test("ads hide the popup and cannot advance content", () => {
++  const f = fixture();
++  f.tick(90);
++  f.ad(true);
++  f.tick(100);
++  assert.equal(f.state(), null);
++  assert.equal(f.controller.finish(), false);
++  assert.deepEqual(f.selections, []);
++});
++test("ignores live, unknown/non-finite durations, and missing next episodes", () => {
++  const f = fixture();
++  f.tick(95, 100, true);
++  assert.equal(f.state(), null);
++  f.tick(0, 0);
++  assert.equal(f.state(), null);
++  f.tick(90, Infinity);
++  assert.equal(f.state(), null);
++  f.controller.configure({ contentId: "one" });
++  f.tick(100);
++  assert.equal(f.controller.finish(), false);
++  assert.deepEqual(f.selections, []);
++});
++test("new content resets dismissal and does not reuse the previous end time", () => {
++  const f = fixture();
++  f.tick(99);
++  f.controller.dismiss();
++  f.configure("two");
++  assert.equal(f.state(), null);
++  assert.equal(f.controller.finish(), false);
++  f.tick(91);
++  assert.equal(f.state()?.secondsRemaining, 9);
++});
++test("accepts host timing overrides without API-specific fields", () => {
++  const f = fixture();
++  f.configure("one", { id: "two", title: "Two" }, 20);
++  f.tick(80);
++  assert.equal(f.state()?.secondsRemaining, 20);
++});
++test("genuine ended advances even when a final timeupdate was not emitted", () => {
++  const f = fixture();
++  f.tick(98);
++  f.play(false);
++  assert.equal(f.controller.finish(), true);
++  assert.deepEqual(f.selections, ["ended"]);
++});
++test("destroy unsubscribes all resources and prevents stale advancement", () => {
++  const f = fixture();
++  f.tick(90);
++  assert.equal(f.subscriptions(), 4);
++  f.controller.destroy();
++  assert.equal(f.subscriptions(), 0);
++  f.tick(100);
++  assert.equal(f.controller.finish(), false);
++  assert.deepEqual(f.selections, []);
++});
+diff --git a/web/tsup.config.ts b/web/tsup.config.ts
+index b90864a4a498abbd2bf437312d5c65d5a3aee2c0..6de17bdd561bacc898757d1fea5f6335a6e41566 100644
+--- a/web/tsup.config.ts
++++ b/web/tsup.config.ts
+@@ -11,6 +11,8 @@ import { defineConfig } from 'tsup';
+ // dependency every host app would need that registry configured too.
+ export default defineConfig({
+   entry: {
++    layout: 'src/controls/PlayerControlsLayout.tsx',
++    'up-next': 'src/upnext/index.ts',
+     shaka: 'src/shaka/index.ts',
+     bitmovin: 'src/bitmovin/index.ts',
+     easelive: 'src/easelive/index.ts',
