@@ -1,0 +1,284 @@
+diff --git a/.env.example b/.env.example
+index 9e62867..2e2fca2 100644
+--- a/.env.example
++++ b/.env.example
+@@ -46,6 +46,11 @@ AVS_API_TARGET=https://varnish.test.pres95.presales-eks.avs-accenture.com
+ # Optional: AVS demo backend — has EPG / TV Guide data, no Podcast / Media tabs.
+ # AVS_API_TARGET=https://demo-api.avs-accenture.com
+ 
++# Optional API region for every platform: web, Tizen and webOS (direct or proxy).
++# Priority: nonblank override > properties.json appRegion > AVS_BASE.
++# Read at start/build time from .env.local; restart web or rebuild/reinstall TV apps after changing.
++# REACT_APP_AVS_REGION=LINDEMARC
++
+ # Samsung Tizen build (`npm run tizen:*`, see TIZEN.md) and LG webOS build (`npm run webos:*`,
+ # see WEBOS.md). A TV has no dev proxy, so the app calls the backends directly. Read only by the
+ # TV builds; `npm start` keeps using the proxy.
+diff --git a/.env.tizen-proxy.local.example b/.env.tizen-proxy.local.example
+index 1b27d4a..afe206e 100644
+--- a/.env.tizen-proxy.local.example
++++ b/.env.tizen-proxy.local.example
+@@ -19,3 +19,7 @@
+ # After applying the patch, restart the proxy AND rebuild/reinstall the widget.
+ REACT_APP_AVS_CONFIG_URL=http://localhost:4001/avs_config
+ REACT_APP_AVS_API_URL=http://localhost:4001/avs_api
++
++# API region inherits REACT_APP_AVS_REGION from .env.local when omitted here.
++# Uncomment to override it for this platform's --proxy build; rebuild/reinstall after changing.
++# REACT_APP_AVS_REGION=LINDEMARC
+diff --git a/.env.webos-proxy.local.example b/.env.webos-proxy.local.example
+index 99bba50..a96449b 100644
+--- a/.env.webos-proxy.local.example
++++ b/.env.webos-proxy.local.example
+@@ -13,3 +13,7 @@
+ # Port must match WEBOS_PROXY_PORT the proxy server was started with (default 4000).
+ REACT_APP_AVS_CONFIG_URL=http://localhost:4000/avs_config
+ REACT_APP_AVS_API_URL=http://localhost:4000/avs_api
++
++# API region inherits REACT_APP_AVS_REGION from .env.local when omitted here.
++# Uncomment to override it for this platform's --proxy build; rebuild/reinstall after changing.
++# REACT_APP_AVS_REGION=LINDEMARC
+diff --git a/README.md b/README.md
+index ad620e1..71be427 100644
+--- a/README.md
++++ b/README.md
+@@ -20,6 +20,20 @@ The dev server proxies `/avs_config` and `/avs_api` to the AVS demo backend via
+ 
+ ---
+ 
++## API region
++
++Set `REACT_APP_AVS_REGION=LINDEMARC` in `.env.local` to select the API region for web,
++Tizen and webOS builds. The priority is a nonblank environment override, then
++`resultObj.appRegion` from `/static/config/properties.json`, then `AVS_BASE`.
++Login/logout and configuration reloads preserve the override. This changes the API region;
++frontend routes still use `/AVS_BASE/...`.
++
++All three builds load `.env.local`. For TV `--proxy` builds, an explicit value in
++`.env.tizen-proxy.local` or `.env.webos-proxy.local` takes precedence over `.env.local`.
++Omit it there to inherit the shared setting. Restart `npm start` for web, or rebuild and
++reinstall a TV package, after changing the region. Standalone TV proxy servers forward the
++region in the request path and need no region setting.
++
+ ## Video player
+ 
+ The players come from `@white-label/player-web` (white-label-player repo), vendored as a packed build in `vendor/white-label-player/web/white-label-player-web-<version>-<sha>.tgz`. `npm install` needs no white-label-player checkout; `vendor/white-label-player/VERSION` records the source commit. (`@white-label/ui-react` still comes from a sibling `../white-label-ui` checkout.)
+diff --git a/TIZEN.md b/TIZEN.md
+index d312bed..2360e5d 100644
+--- a/TIZEN.md
++++ b/TIZEN.md
+@@ -127,6 +127,11 @@ TIZEN_AUTHOR_PASS=<p> TIZEN_DIST_PASS=<p> npm run tizen:setup -- --force # recre
+ 
+ ### 5. Configure backend URLs
+ 
++The API region uses `REACT_APP_AVS_REGION` from `.env.local`, like the web build.
++For example, `REACT_APP_AVS_REGION=LINDEMARC` overrides the bootstrap properties region.
++A value in `.env.tizen-proxy.local` overrides the shared value for `--proxy` builds;
++omit it there to inherit `.env.local`. Rebuild and reinstall after changing it.
++
+ Copy `.env.example` → `.env.local` and set the AVS backend URLs:
+ 
+ ```
+diff --git a/WEBOS.md b/WEBOS.md
+index a61056c..f877c27 100644
+--- a/WEBOS.md
++++ b/WEBOS.md
+@@ -37,6 +37,11 @@ The Simulator version is read from the `.app` name in the Simulator folder; set
+ 
+ ### Using a local proxy instead of the backends directly
+ 
++The API region uses `REACT_APP_AVS_REGION` from `.env.local`, like the web and Tizen builds.
++For example, `REACT_APP_AVS_REGION=LINDEMARC` overrides the bootstrap properties region.
++A value in `.env.webos-proxy.local` overrides the shared value for `--proxy` builds;
++omit it there to inherit `.env.local`. Rebuild and reinstall after changing it.
++
+ `npm start` gets `/avs_config` / `/avs_api` / `/avs_cdn` proxying for free from the CRA dev
+ server (`src/setupProxy.js`). A packaged webOS build has no dev server, so by default it
+ calls the backends directly (see `isTvBuild()` in `AvsApiConfig.ts`). To route it through a
+diff --git a/src/api_config/AvsApiConfig.ts b/src/api_config/AvsApiConfig.ts
+index 37da387..ac38606 100644
+--- a/src/api_config/AvsApiConfig.ts
++++ b/src/api_config/AvsApiConfig.ts
+@@ -27,6 +27,11 @@ function detectPlatform(): string {
+     return 'CHROME_HTML5';
+ }
+ 
++// Shared by web, Tizen and webOS. The build-time override must survive properties.json.
++function resolveAppRegion(configuredRegion?: string): string {
++    return process.env.REACT_APP_AVS_REGION?.trim() || configuredRegion?.trim() || 'AVS_BASE';
++}
++
+ export function MakeApiUrl(shortUrl: string): string {
+     return AvsApiConfig.getApiBaseUrl() + shortUrl;
+ }
+@@ -64,7 +69,7 @@ export class AvsApiConfig {
+     protected static cluster: string = Cluster.Anonimous;
+     protected static appLanguage: string = 'ENG';
+     protected static platform: string = detectPlatform();
+-    protected static appRegion: string = 'AVS_BASE';
++    protected static appRegion: string = resolveAppRegion();
+     protected static apiBaseUrl: string = AvsApiConfig.calcBaseUrl();
+ 
+     protected static calcBaseUrl() {
+@@ -151,7 +156,7 @@ export class AvsApiConfig {
+     }
+ 
+     public static UpdateProperties(properties: IConfigProperties): void {
+-        this.appRegion = properties.appRegion;
++        this.appRegion = resolveAppRegion(properties.appRegion);
+         this.appVersion = properties.appVersion;
+         this.appProtocol = properties.appProtocol;
+         //  Only apply the backend URL from config when we are NOT going through a dev proxy
+@@ -168,5 +173,6 @@ export class AvsApiConfig {
+         }
+         this.appTenant = properties.appTenant;
+         this.appLanguage = properties.appLanguage;
++        this.updateBaseUrl();
+     }
+ }
+diff --git a/src/ui/elements/playerEpisodeNavigation.ts b/src/ui/elements/playerEpisodeNavigation.ts
+index 61cbfb7..df0a21b 100644
+--- a/src/ui/elements/playerEpisodeNavigation.ts
++++ b/src/ui/elements/playerEpisodeNavigation.ts
+@@ -14,7 +14,8 @@ export function navigationKey(event: KeyboardEvent): string {
+         39: 'ArrowRight',
+         40: 'ArrowDown',
+     };
+-    return event.key && event.key !== 'Unidentified' ? event.key : (byCode[event.keyCode] ?? event.key);
++    // Legacy or synthetic key events may omit `key`; always return a string for navigation consumers.
++    return event.key && event.key !== 'Unidentified' ? event.key : (byCode[event.keyCode] ?? event.key ?? '');
+ }
+ 
+ export function hasOpenPlayerPanel(player: HTMLElement): boolean {
+diff --git a/src/ui/elements/useTvNavigation.test.ts b/src/ui/elements/useTvNavigation.test.ts
+index b7557b0..8278463 100644
+--- a/src/ui/elements/useTvNavigation.test.ts
++++ b/src/ui/elements/useTvNavigation.test.ts
+@@ -1,4 +1,50 @@
+-import { scrollDelta } from './useTvNavigation';
++import { fireEvent, renderHook } from '@testing-library/react';
++import { navigationKey } from './playerEpisodeNavigation';
++import { scrollDelta, useTvNavigation } from './useTvNavigation';
++
++describe('keyboard navigation with legacy events', () => {
++    function legacyKeyDown(keyCode: number): KeyboardEvent {
++        const event = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, keyCode });
++        Object.defineProperty(event, 'key', { value: undefined });
++        return event;
++    }
++
++    it.each([0, 65, 229])('ignores unnamed key events with keyCode %i while entering credentials', (keyCode) => {
++        const { unmount } = renderHook(() => useTvNavigation());
++        const input = document.createElement('input');
++        input.type = 'password';
++        document.body.appendChild(input);
++        input.focus();
++        const event = legacyKeyDown(keyCode);
++        try {
++            expect(navigationKey(event)).toBe('');
++            fireEvent(input, event);
++            expect(document.activeElement).toBe(input);
++            expect(event.defaultPrevented).toBe(false);
++        } finally {
++            unmount();
++            input.remove();
++        }
++    });
++
++    it('still activates a focused role button with a keyCode-only Enter event', () => {
++        const { unmount } = renderHook(() => useTvNavigation());
++        const button = document.createElement('div');
++        button.setAttribute('role', 'button');
++        button.tabIndex = 0;
++        const onClick = jest.fn();
++        button.addEventListener('click', onClick);
++        document.body.appendChild(button);
++        button.focus();
++        try {
++            fireEvent(button, legacyKeyDown(13));
++            expect(onClick).toHaveBeenCalledTimes(1);
++        } finally {
++            unmount();
++            button.remove();
++        }
++    });
++});
+ 
+ describe('scrollDelta', () => {
+     //  View 0..1000, item 200 wide, 100 margin.
+diff --git a/src/api_config/AvsApiConfig.test.ts b/src/api_config/AvsApiConfig.test.ts
+new file mode 100644
+index 0000000..c8039a8
+--- /dev/null
++++ b/src/api_config/AvsApiConfig.test.ts
+@@ -0,0 +1,61 @@
++import { IConfigProperties } from '../domain/config/ConfigProperties';
++
++jest.mock('../tizen/tizen-keys', () => ({ isTizen: () => false }));
++jest.mock('../webos/webos-keys', () => ({ isWebOS: () => false }));
++jest.mock('./TizenProxySession', () => ({ usesTizenProxySession: () => false }));
++
++const properties: IConfigProperties = {
++    appRegion: 'CATALOG_REGION',
++    appVersion: '1.6',
++    appProtocol: 'https',
++    appHost: 'api.example.com',
++    appTenant: 'AGL',
++    appLanguage: 'ENG',
++};
++
++describe.each(['', 'TIZEN', 'WEBOS'])('API region on %s builds', (platform) => {
++    const originalEnv = { ...process.env };
++
++    beforeEach(() => {
++        jest.resetModules();
++        process.env = { ...originalEnv, REACT_APP_PLATFORM: platform };
++        delete process.env.REACT_APP_AVS_REGION;
++    });
++
++    afterEach(() => {
++        process.env = { ...originalEnv };
++    });
++
++    it('preserves the environment override through config reload, authentication and locale changes', () => {
++        process.env.REACT_APP_AVS_REGION = ' LINDEMARC ';
++        const { AvsApiConfig } = require('./AvsApiConfig');
++        expect(AvsApiConfig.getApiBaseUrl()).toMatch(/\/LINDEMARC$/);
++
++        AvsApiConfig.UpdateProperties(properties);
++        expect(AvsApiConfig.getApiBaseUrl()).toMatch(/\/LINDEMARC$/);
++        AvsApiConfig.onUserLogin();
++        expect(AvsApiConfig.getApiBaseUrl()).toContain('/R/ENG/');
++        expect(AvsApiConfig.getApiBaseUrl()).toMatch(/\/LINDEMARC$/);
++
++        AvsApiConfig.UpdateProperties({ ...properties, appRegion: 'OTHER_REGION' });
++        AvsApiConfig.changeLocale('ITA');
++        AvsApiConfig.onUserLogout();
++        expect(AvsApiConfig.getApiBaseUrl()).toContain('/A/ITA/');
++        expect(AvsApiConfig.getApiBaseUrl()).toMatch(/\/LINDEMARC$/);
++    });
++
++    it.each([undefined, '', '   '])('uses backend properties without a nonblank override (%s)', (region) => {
++        if (region !== undefined) process.env.REACT_APP_AVS_REGION = region;
++        const { AvsApiConfig } = require('./AvsApiConfig');
++        expect(AvsApiConfig.getApiBaseUrl()).toMatch(/\/AVS_BASE$/);
++
++        AvsApiConfig.UpdateProperties(properties);
++        expect(AvsApiConfig.getApiBaseUrl()).toMatch(/\/CATALOG_REGION$/);
++        AvsApiConfig.onUserLogin();
++        expect(AvsApiConfig.getApiBaseUrl()).toMatch(/\/CATALOG_REGION$/);
++
++        AvsApiConfig.UpdateProperties({ ...properties, appRegion: '' });
++        AvsApiConfig.onUserLogout();
++        expect(AvsApiConfig.getApiBaseUrl()).toMatch(/\/AVS_BASE$/);
++    });
++});
+diff --git a/.env.local b/.env.local
+--- a/.env.local
++++ b/.env.local
+@@ -46 +46,3 @@
+-REACT_APP_AVS_PLATFORM=CHROME_HTML5
+\ No newline at end of file
++REACT_APP_AVS_PLATFORM=CHROME_HTML5
++# API region shared by web, Tizen and webOS builds.
++REACT_APP_AVS_REGION=LINDEMARC
