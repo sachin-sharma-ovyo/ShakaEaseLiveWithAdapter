@@ -1,0 +1,55 @@
+diff --git a/src/services/player/mockAdvertising.ts b/src/services/player/mockAdvertising.ts
+index 624cea1..d550e71 100644
+--- a/src/services/player/mockAdvertising.ts
++++ b/src/services/player/mockAdvertising.ts
+@@ -26,6 +26,12 @@ export const MOCK_ADVERTISING: PlayerAdvertising = {
+     ],
+ };
+ 
++// Tizen ad testing uses only non-skippable linear creatives, including mid-rolls.
++const TIZEN_MOCK_ADVERTISING: PlayerAdvertising = {
++    ...MOCK_ADVERTISING,
++    breaks: MOCK_ADVERTISING.breaks.map((adBreak) => ({ ...adBreak, tagUrl: LINEAR_TAG })),
++};
++
+ type Env = { readonly [key: string]: string | undefined };
+ 
+ /**
+@@ -39,5 +45,6 @@ export function isMockAdvertisingEnabled(env: Env = process.env): boolean {
+ }
+ 
+ export function getMockAdvertising(env: Env = process.env): PlayerAdvertising | undefined {
+-    return isMockAdvertisingEnabled(env) ? MOCK_ADVERTISING : undefined;
++    if (!isMockAdvertisingEnabled(env)) return undefined;
++    return env.REACT_APP_PLATFORM === 'TIZEN' ? TIZEN_MOCK_ADVERTISING : MOCK_ADVERTISING;
+ }
+diff --git a/src/services/player/mockAdvertising.test.ts b/src/services/player/mockAdvertising.test.ts
+new file mode 100644
+index 0000000..b9fdaa8
+--- /dev/null
++++ b/src/services/player/mockAdvertising.test.ts
+@@ -0,0 +1,24 @@
++import { getMockAdvertising, MOCK_ADVERTISING } from './mockAdvertising';
++
++describe('Tizen mock advertising', () => {
++    it('uses only non-skippable linear tags for every ad break', () => {
++        const config = getMockAdvertising({ REACT_APP_PLATFORM: 'TIZEN', REACT_APP_MOCK_ADS: 'true' });
++        expect(config?.breaks.map((item) => item.kind)).toEqual(['pre', 'mid', 'post']);
++        for (const item of config!.breaks) {
++            const tag = new URL(item.tagUrl);
++            expect(tag.searchParams.get('cust_params')).toBe('sample_ct=linear');
++            expect(tag.searchParams.get('output')).toBe('vast');
++            expect(item.tagUrl).not.toContain('skippable');
++        }
++        expect(config?.breaks.map((item) => item.offsetSec)).toEqual([0, 90, 0]);
++    });
++
++    it('keeps production ads off unless explicitly enabled', () => {
++        expect(getMockAdvertising({ REACT_APP_PLATFORM: 'TIZEN', NODE_ENV: 'production' })).toBeUndefined();
++        expect(getMockAdvertising({ REACT_APP_PLATFORM: 'TIZEN', REACT_APP_MOCK_ADS: 'false' })).toBeUndefined();
++    });
++
++    it('preserves the existing web test schedule', () => {
++        expect(getMockAdvertising({ NODE_ENV: 'development' })).toBe(MOCK_ADVERTISING);
++    });
++});
