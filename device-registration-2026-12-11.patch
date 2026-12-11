@@ -1,0 +1,745 @@
+diff --git a/scripts/react-scripts.js b/scripts/react-scripts.js
+index c6e16e3..4a6b21c 100644
+--- a/scripts/react-scripts.js
++++ b/scripts/react-scripts.js
+@@ -32,6 +32,13 @@ if (command !== 'start' && command !== 'build') {
+ process.env.NODE_ENV = command === 'build' ? 'production' : 'development';
+ require('react-scripts/config/env');
+ 
++// Scope local registration records when a developer changes the backend behind
++// /avs_api, without publishing the server-only AVS_API_TARGET URL in the bundle.
++process.env.REACT_APP_AVS_REGISTRATION_ENV = require('crypto')
++    .createHash('sha256')
++    .update((process.env.AVS_API_TARGET || '').trim() || 'https://varnish.test.pres95.presales-eks.avs-accenture.com')
++    .digest('hex');
++
+ const player = process.env.REACT_APP_PLAYER || DEFAULT_PLAYER;
+ if (!PLAYERS.includes(player)) {
+     console.error(`REACT_APP_PLAYER must be one of: ${PLAYERS.join(', ')} (got "${player}").`);
+diff --git a/src/api_config/AvsApiConfig.test.ts b/src/api_config/AvsApiConfig.test.ts
+index c8039a8..83cc893 100644
+--- a/src/api_config/AvsApiConfig.test.ts
++++ b/src/api_config/AvsApiConfig.test.ts
+@@ -58,4 +58,12 @@ describe.each(['', 'TIZEN', 'WEBOS'])('API region on %s builds', (platform) => {
+         AvsApiConfig.onUserLogout();
+         expect(AvsApiConfig.getApiBaseUrl()).toMatch(/\/AVS_BASE$/);
+     });
++
++    it('isolates registration records when the backend behind a proxy changes', () => {
++        const { AvsApiConfig } = require('./AvsApiConfig');
++        process.env.REACT_APP_AVS_REGISTRATION_ENV = 'backend-one';
++        const first = AvsApiConfig.getDeviceRegistrationScope();
++        process.env.REACT_APP_AVS_REGISTRATION_ENV = 'backend-two';
++        expect(AvsApiConfig.getDeviceRegistrationScope()).not.toBe(first);
++    });
+ });
+diff --git a/src/api_config/AvsApiConfig.ts b/src/api_config/AvsApiConfig.ts
+index 3a7ea01..890d690 100644
+--- a/src/api_config/AvsApiConfig.ts
++++ b/src/api_config/AvsApiConfig.ts
+@@ -104,6 +104,17 @@ export class AvsApiConfig {
+         return this.apiBaseUrl;
+     }
+ 
++    /** Registration belongs to an account's backend namespace, independent of locale and login cluster. */
++    public static getDeviceRegistrationScope(): string {
++        return JSON.stringify([
++            this.serverBaseUrl,
++            process.env.REACT_APP_AVS_REGISTRATION_ENV || '',
++            this.appTenant,
++            this.appRegion,
++            this.platform,
++        ]);
++    }
++
+     public static anonimousSetup(
+         serverUrlPort: string,
+         tenant: string,
+diff --git a/src/modules/ContentPageModule.ts b/src/modules/ContentPageModule.ts
+index aefbcf5..66df589 100644
+--- a/src/modules/ContentPageModule.ts
++++ b/src/modules/ContentPageModule.ts
+@@ -6,6 +6,7 @@ import { VodBookmarkUseCase } from '../usecases/content_page/VodBookmarkUseCase'
+ import { EpgScheduleUseCase } from '../usecases/content_page/EpgScheduleUseCase';
+ import { PlaybackSessionUseCase } from '../usecases/content_page/PlaybackSessionUseCase';
+ import { RegisterDeviceUseCase } from '../usecases/auth/RegisterDeviceUseCase';
++import { LocalStorageDeviceRegistrationStore } from '../repositories/auth/LocalStorageDeviceRegistrationStore';
+ import { ContentCollectionRepository } from '../repositories/content_page/ContentCollectionRepository';
+ import { ChannelCollectionRepository } from '../repositories/content_page/ChannelCollectionRepository';
+ import { PageRepository } from '../repositories/content_page/PageRepository';
+@@ -115,7 +116,10 @@ export function LoadEaseLive(): Promise<IEaseLive> {
+ }
+ 
+ const playbackSession = new PlaybackSessionUseCase(new SessionRepository(new SessionService()));
+-const registerDevice = new RegisterDeviceUseCase(new UserDeviceRepository(new GenericService()));
++const registerDevice = new RegisterDeviceUseCase(
++    new UserDeviceRepository(new GenericService()),
++    new LocalStorageDeviceRegistrationStore()
++);
+ 
+ export function GetPlaybackSessionUseCase() {
+     return playbackSession;
+diff --git a/src/repositories/auth/AuthRepository.ts b/src/repositories/auth/AuthRepository.ts
+index f70cebe..d91d340 100644
+--- a/src/repositories/auth/AuthRepository.ts
++++ b/src/repositories/auth/AuthRepository.ts
+@@ -7,10 +7,12 @@ import {
+ } from '../../domain/auth/Auth';
+ import { IAuthRepository } from '../../usecases/RepositoryInterfaces';
+ import { IAuthService } from '../ServiceInterfaces';
+-import { GetPlatform } from '../../api_config/AvsApiConfig';
++import { AvsApiConfig, GetPlatform } from '../../api_config/AvsApiConfig';
+ import { GetDeviceId, DEVICE_ID_TYPE } from '../../api_config/DeviceId';
++import { clearAccountSession, getAccountSessionGeneration, setAccountSession } from '../../api_config/AccountSession';
+ 
+ interface UserProfileDataDTO {
++    userId?: string | number;
+     mobilePhone?: string;
+     //  Sibling of userProfileData on profileData (same level PUT writes to).
+     isChannelHidingEnabled?: UserProfileFlag;
+@@ -73,6 +75,8 @@ export class AuthRepository implements IAuthRepository {
+     }
+ 
+     public login(credentials: ICredentials): Promise<ILoginResult> {
++        // A previous account's identity must never be used during a new login.
++        clearAccountSession();
+         return this.service
+             .login(this.toLoginBody(credentials))
+             .then((response) => {
+@@ -85,6 +89,8 @@ export class AuthRepository implements IAuthRepository {
+     }
+ 
+     public logout(): Promise<void> {
++        // Only the active identity is cleared. Successful registrations remain saved.
++        clearAccountSession();
+         //  DELETE the device session: { logoutDevice, accountDeviceId }. Best-effort
+         //  (resolve even on failure) so sign-out never hangs the UI.
+         const body = { logoutDevice: true, accountDeviceId: GetDeviceId() };
+@@ -95,6 +101,8 @@ export class AuthRepository implements IAuthRepository {
+     }
+ 
+     public async fetchProfile(): Promise<IUserProfile> {
++        const generation = getAccountSessionGeneration();
++        const scope = AvsApiConfig.getDeviceRegistrationScope();
+         const response: UserProfileResponse = await this.service.fetchProfile();
+         // Live responses wrap UserProfile in profile.profileData; some SDK
+         // versions return UserProfile directly in resultObj.
+@@ -103,6 +111,7 @@ export class AuthRepository implements IAuthRepository {
+         if (response?.resultCode !== 'OK' || !account || !data) {
+             throw new Error('PROFILE_UNAVAILABLE');
+         }
++        setAccountSession(account.userId, generation, scope);
+         // AVS UserProfile/UserProfileData schema (demo SDK): surname, email and
+         // birthdate (epoch seconds) are nested; mobilePhone is on UserProfile.
+         const stringValue = (value: unknown): string => (typeof value === 'string' ? value : '');
+@@ -174,11 +183,20 @@ export class AuthRepository implements IAuthRepository {
+     }
+ 
+     public checkSession(): Promise<boolean> {
++        const generation = clearAccountSession();
++        const scope = AvsApiConfig.getDeviceRegistrationScope();
+         //  GET /USER/PROFILE: resultCode OK ⇒ logged in; 401 "User not logged in"
+         //  (HTTP 200 + resultCode KO, or a rejection) ⇒ anonymous.
+         return this.service
+             .fetchProfile()
+-            .then((response) => (response?.resultCode ?? '') === 'OK')
++            .then((response: UserProfileResponse) => {
++                const ok = response?.resultCode === 'OK';
++                if (ok) {
++                    const account = response.resultObj?.profile?.profileData ?? response.resultObj;
++                    setAccountSession(account?.userId, generation, scope);
++                }
++                return ok;
++            })
+             .catch(() => false);
+     }
+ }
+diff --git a/src/repositories/auth/UserDeviceRepository.test.ts b/src/repositories/auth/UserDeviceRepository.test.ts
+index b154776..f618f4c 100644
+--- a/src/repositories/auth/UserDeviceRepository.test.ts
++++ b/src/repositories/auth/UserDeviceRepository.test.ts
+@@ -43,6 +43,17 @@ describe('device registration', () => {
+         );
+     });
+ 
++    it('registers the exact device captured for the saved registration record', async () => {
++        postData.mockResolvedValueOnce({ resultCode: 'OK' });
++        jest.mocked(GetDeviceId).mockClear();
++        await repository.registerDevice('captured-device');
++        expect(GetDeviceId).not.toHaveBeenCalled();
++        expect(postData).toHaveBeenCalledWith('/USER/DEVICES/captured-device', {
++            deviceIdType: DEVICE_ID_TYPE,
++            pairingEnabled: 'N',
++        });
++    });
++
+     it('rejects a response without an envelope', async () => {
+         postData.mockResolvedValueOnce(undefined);
+         await expect(repository.registerDevice()).rejects.toThrow('Device registration rejected — invalid response');
+diff --git a/src/repositories/auth/UserDeviceRepository.ts b/src/repositories/auth/UserDeviceRepository.ts
+index 0eca8fc..786dabf 100644
+--- a/src/repositories/auth/UserDeviceRepository.ts
++++ b/src/repositories/auth/UserDeviceRepository.ts
+@@ -11,8 +11,8 @@ interface RegisterDeviceResponse {
+ export class UserDeviceRepository implements IUserDeviceRepository {
+     constructor(private service: IService) {}
+ 
+-    public async registerDevice(): Promise<void> {
+-        const path = `/USER/DEVICES/${encodeURIComponent(GetDeviceId())}`;
++    public async registerDevice(deviceId: string = GetDeviceId()): Promise<void> {
++        const path = `/USER/DEVICES/${encodeURIComponent(deviceId)}`;
+         const response: RegisterDeviceResponse = await this.service.postData(path, {
+             deviceIdType: DEVICE_ID_TYPE,
+             pairingEnabled: 'N',
+diff --git a/src/usecases/RepositoryInterfaces.ts b/src/usecases/RepositoryInterfaces.ts
+index f90eaa1..ba5d30b 100644
+--- a/src/usecases/RepositoryInterfaces.ts
++++ b/src/usecases/RepositoryInterfaces.ts
+@@ -9,6 +9,7 @@ import { IDictionary } from '../domain/config/Dictionary';
+ import { IStreamInfo, IStreamSession } from '../domain/content_page/Stream';
+ import { IProgramSlot } from '../domain/content_page/Epg';
+ import { ICredentials, ILoginResult, IUserProfile, IUpdateUserProfileRequest } from '../domain/auth/Auth';
++import { IDeviceRegistrationContext } from '../domain/auth/DeviceRegistration';
+ 
+ export interface IEpgRepository {
+     /**
+@@ -83,7 +84,13 @@ export interface IStreamRepository {
+ }
+ 
+ export interface IUserDeviceRepository {
+-    registerDevice(): Promise<void>;
++    registerDevice(deviceId?: string): Promise<void>;
++}
++
++export interface IDeviceRegistrationStore {
++    getContext(): IDeviceRegistrationContext | undefined;
++    isRegistered(context: IDeviceRegistrationContext): boolean;
++    markRegistered(context: IDeviceRegistrationContext): void;
+ }
+ 
+ export interface ISessionRepository {
+diff --git a/src/usecases/auth/RegisterDeviceUseCase.test.ts b/src/usecases/auth/RegisterDeviceUseCase.test.ts
+index 330e3d2..0d06ff1 100644
+--- a/src/usecases/auth/RegisterDeviceUseCase.test.ts
++++ b/src/usecases/auth/RegisterDeviceUseCase.test.ts
+@@ -1,28 +1,202 @@
+ import { RegisterDeviceUseCase } from './RegisterDeviceUseCase';
++import { LocalStorageDeviceRegistrationStore } from '../../repositories/auth/LocalStorageDeviceRegistrationStore';
++import { AuthRepository } from '../../repositories/auth/AuthRepository';
++import { IAuthService } from '../../repositories/ServiceInterfaces';
++import { AvsApiConfig } from '../../api_config/AvsApiConfig';
++import { clearAccountSession, setAccountSession } from '../../api_config/AccountSession';
++import { GetDeviceId } from '../../api_config/DeviceId';
+ 
+-describe('RegisterDeviceUseCase', () => {
+-    it('logs success without waiting for registration in the playback caller', async () => {
+-        const log = jest.spyOn(console, 'log').mockImplementation(() => {});
+-        const registerDevice = jest.fn().mockResolvedValue(undefined);
+-        try {
+-            expect(new RegisterDeviceUseCase({ registerDevice }).execute()).toBeUndefined();
+-            await new Promise((resolve) => setTimeout(resolve, 0));
+-            expect(registerDevice).toHaveBeenCalledTimes(1);
+-            expect(log).toHaveBeenCalledWith('[AVS] Device registration succeeded');
+-        } finally {
+-            log.mockRestore();
+-        }
++jest.mock('../../api_config/DeviceId', () => ({ GetDeviceId: jest.fn(() => 'device-1') }));
++
++const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
++
++function identify(userId: string) {
++    const generation = clearAccountSession();
++    setAccountSession(userId, generation, AvsApiConfig.getDeviceRegistrationScope());
++}
++
++function setup() {
++    const registerDevice = jest.fn().mockResolvedValue(undefined);
++    const useCase = new RegisterDeviceUseCase({ registerDevice }, new LocalStorageDeviceRegistrationStore());
++    return { registerDevice, useCase };
++}
++
++describe('persisted device registration', () => {
++    beforeEach(() => {
++        localStorage.clear();
++        clearAccountSession();
++        jest.mocked(GetDeviceId).mockReturnValue('device-1');
++        AvsApiConfig.registeredSetup('/api-one', 'tenant', '1.6', 'ENG', 'CHROME_HTML5');
++        identify('user-A');
++        jest.spyOn(console, 'log').mockImplementation(() => {});
++        jest.spyOn(console, 'warn').mockImplementation(() => {});
++    });
++
++    afterEach(() => jest.restoreAllMocks());
++
++    it('registers on first playback and skips later playback, episode changes and fresh instances', async () => {
++        const { registerDevice, useCase } = setup();
++        expect(useCase.execute()).toBeUndefined();
++        await settle();
++        expect(registerDevice).toHaveBeenCalledWith('device-1');
++        useCase.execute();
++        await settle();
++        expect(registerDevice).toHaveBeenCalledTimes(1);
++        const afterReload = setup();
++        afterReload.useCase.execute();
++        await settle();
++        expect(afterReload.registerDevice).not.toHaveBeenCalled();
++    });
++
++    it('saves only after success and retries a rejected request', async () => {
++        const { registerDevice, useCase } = setup();
++        registerDevice.mockRejectedValueOnce(new Error('offline'));
++        useCase.execute();
++        await settle();
++        expect(localStorage.length).toBe(0);
++        expect(console.warn).toHaveBeenCalledWith('[AVS] Device registration failed —', 'offline');
++        useCase.execute();
++        await settle();
++        useCase.execute();
++        await settle();
++        expect(registerDevice).toHaveBeenCalledTimes(2);
++    });
++
++    it('keeps separate records for accounts and reuses the returning account after logout', async () => {
++        const { registerDevice, useCase } = setup();
++        useCase.execute();
++        await settle();
++        const saved = Object.keys(localStorage);
++        const logout = jest.fn().mockResolvedValue(undefined);
++        await new AuthRepository({ logout } as unknown as IAuthService).logout();
++        expect(new LocalStorageDeviceRegistrationStore().getContext()).toBeUndefined();
++        expect(Object.keys(localStorage)).toEqual(saved);
++        identify('user-B');
++        useCase.execute();
++        await settle();
++        expect(registerDevice).toHaveBeenCalledTimes(2);
++        identify('user-A');
++        useCase.execute();
++        await settle();
++        expect(registerDevice).toHaveBeenCalledTimes(2);
++        expect(localStorage.length).toBe(2);
+     });
+ 
+-    it('logs a failed registration without propagating it to playback', async () => {
+-        const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+-        const registerDevice = jest.fn().mockRejectedValue(new Error('offline'));
+-        try {
+-            expect(new RegisterDeviceUseCase({ registerDevice }).execute()).toBeUndefined();
+-            await new Promise((resolve) => setTimeout(resolve, 0));
+-            expect(warn).toHaveBeenCalledWith('[AVS] Device registration failed —', 'offline');
+-        } finally {
+-            warn.mockRestore();
++    it.each(['device', 'backend', 'tenant', 'platform', 'region'])(
++        'does not reuse another %s registration',
++        async (change) => {
++            const { registerDevice, useCase } = setup();
++            useCase.execute();
++            await settle();
++            if (change === 'device') jest.mocked(GetDeviceId).mockReturnValue('device-2');
++            if (change === 'backend') AvsApiConfig.registeredSetup('/api-two', 'tenant', '1.6', 'ENG', 'CHROME_HTML5');
++            if (change === 'tenant') AvsApiConfig.registeredSetup('/api-one', 'other', '1.6', 'ENG', 'CHROME_HTML5');
++            if (change === 'platform') AvsApiConfig.registeredSetup('/api-one', 'tenant', '1.6', 'ENG', 'TIZEN_HTML5');
++            const previousRegion = process.env.REACT_APP_AVS_REGION;
++            if (change === 'region') {
++                process.env.REACT_APP_AVS_REGION = 'other-region';
++                AvsApiConfig.UpdateProperties({
++                    appTenant: 'tenant',
++                    appLanguage: 'ENG',
++                    appVersion: '1.6',
++                    appRegion: 'AVS_BASE',
++                    appHost: 'api.example.com',
++                    appProtocol: 'https',
++                });
++            }
++            try {
++                identify('user-A');
++                useCase.execute();
++                await settle();
++                expect(registerDevice).toHaveBeenCalledTimes(2);
++            } finally {
++                if (previousRegion === undefined) delete process.env.REACT_APP_AVS_REGION;
++                else process.env.REACT_APP_AVS_REGION = previousRegion;
++                AvsApiConfig.UpdateProperties({
++                    appTenant: 'tenant',
++                    appLanguage: 'ENG',
++                    appVersion: '1.6',
++                    appRegion: 'AVS_BASE',
++                    appHost: 'api.example.com',
++                    appProtocol: 'https',
++                });
++            }
+         }
++    );
++
++    it('does not register again just because locale or login cluster changes', async () => {
++        const { registerDevice, useCase } = setup();
++        useCase.execute();
++        await settle();
++        AvsApiConfig.changeLocale('ITA');
++        AvsApiConfig.onUserLogout();
++        AvsApiConfig.onUserLogin();
++        useCase.execute();
++        await settle();
++        expect(registerDevice).toHaveBeenCalledTimes(1);
++    });
++
++    it('ignores malformed markers', async () => {
++        const { registerDevice, useCase } = setup();
++        useCase.execute();
++        await settle();
++        const key = localStorage.key(0)!;
++        localStorage.setItem(key, '{broken');
++        useCase.execute();
++        await settle();
++        expect(registerDevice).toHaveBeenCalledTimes(2);
++        expect(localStorage.getItem(key)).toBe('registered');
++    });
++
++    it('does not persist success without a verified account', async () => {
++        clearAccountSession();
++        const { registerDevice, useCase } = setup();
++        useCase.execute();
++        await settle();
++        useCase.execute();
++        await settle();
++        expect(registerDevice).toHaveBeenCalledTimes(2);
++        expect(localStorage.length).toBe(0);
++    });
++
++    it('does not reuse an identity from a different environment', async () => {
++        AvsApiConfig.registeredSetup('/api-two', 'tenant', '1.6', 'ENG', 'CHROME_HTML5');
++        expect(new LocalStorageDeviceRegistrationStore().getContext()).toBeUndefined();
++    });
++
++    it('does not mark the new account when an old registration finishes after account switching', async () => {
++        const { registerDevice, useCase } = setup();
++        let finish!: () => void;
++        registerDevice.mockImplementationOnce(
++            () =>
++                new Promise<void>((resolve) => {
++                    finish = resolve;
++                })
++        );
++        useCase.execute();
++        await settle();
++        identify('user-B');
++        finish();
++        await settle();
++        useCase.execute();
++        await settle();
++        expect(registerDevice).toHaveBeenCalledTimes(2);
++        identify('user-A');
++        useCase.execute();
++        await settle();
++        expect(registerDevice).toHaveBeenCalledTimes(2);
++    });
++
++    it.each(['getItem', 'setItem'] as const)('continues playback when storage %s throws', async (method) => {
++        jest.spyOn(Storage.prototype, method).mockImplementation(() => {
++            throw new Error('storage blocked');
++        });
++        const { registerDevice, useCase } = setup();
++        useCase.execute();
++        await settle();
++        useCase.execute();
++        await settle();
++        expect(registerDevice).toHaveBeenCalledTimes(2);
++        expect(console.warn).not.toHaveBeenCalled();
+     });
+ });
+diff --git a/src/usecases/auth/RegisterDeviceUseCase.ts b/src/usecases/auth/RegisterDeviceUseCase.ts
+index ec22c9f..21cb061 100644
+--- a/src/usecases/auth/RegisterDeviceUseCase.ts
++++ b/src/usecases/auth/RegisterDeviceUseCase.ts
+@@ -1,12 +1,21 @@
+-import { IUserDeviceRepository } from '../RepositoryInterfaces';
++import { IDeviceRegistrationStore, IUserDeviceRepository } from '../RepositoryInterfaces';
+ 
+ export class RegisterDeviceUseCase {
+-    constructor(private repository: IUserDeviceRepository) {}
++    constructor(
++        private repository: IUserDeviceRepository,
++        private registrations: IDeviceRegistrationStore
++    ) {}
+ 
+     public execute(): void {
+         void Promise.resolve()
+-            .then(() => this.repository.registerDevice())
+-            .then(() => console.log('[AVS] Device registration succeeded'))
++            .then(async () => {
++                const context = this.registrations.getContext();
++                if (context && this.registrations.isRegistered(context)) return;
++                // No verified account identity means no persisted success can be trusted.
++                await this.repository.registerDevice(context?.deviceId);
++                if (context) this.registrations.markRegistered(context);
++                console.log('[AVS] Device registration succeeded');
++            })
+             .catch((err: unknown) =>
+                 console.warn('[AVS] Device registration failed —', err instanceof Error ? err.message : err)
+             );
+diff --git a/src/api_config/AccountSession.ts b/src/api_config/AccountSession.ts
+new file mode 100644
+index 0000000..da5c825
+--- /dev/null
++++ b/src/api_config/AccountSession.ts
+@@ -0,0 +1,30 @@
++import { AvsApiConfig } from './AvsApiConfig';
++
++// Identity is held only for the authenticated session. Persisted registration records
++// are independent, so signing out does not remove another account's registration.
++let generation = 0;
++let account: { userId: string; scope: string } | undefined;
++
++export function clearAccountSession(): number {
++    account = undefined;
++    return ++generation;
++}
++
++export function getAccountSessionGeneration(): number {
++    return generation;
++}
++
++export function setAccountSession(userId: unknown, expectedGeneration: number, scope: string): void {
++    if (generation !== expectedGeneration || scope !== AvsApiConfig.getDeviceRegistrationScope()) return;
++    const id =
++        typeof userId === 'number' && Number.isSafeInteger(userId) && userId > 0
++            ? String(userId)
++            : typeof userId === 'string'
++              ? userId.trim()
++              : '';
++    account = id ? { userId: id, scope } : undefined;
++}
++
++export function getAccountSession(): { userId: string; scope: string } | undefined {
++    return account?.scope === AvsApiConfig.getDeviceRegistrationScope() ? account : undefined;
++}
+diff --git a/src/domain/auth/DeviceRegistration.ts b/src/domain/auth/DeviceRegistration.ts
+new file mode 100644
+index 0000000..a40c5e8
+--- /dev/null
++++ b/src/domain/auth/DeviceRegistration.ts
+@@ -0,0 +1,5 @@
++export interface IDeviceRegistrationContext {
++    scope: string;
++    userId: string;
++    deviceId: string;
++}
+diff --git a/src/repositories/auth/LocalStorageDeviceRegistrationStore.ts b/src/repositories/auth/LocalStorageDeviceRegistrationStore.ts
+new file mode 100644
+index 0000000..b5fd64a
+--- /dev/null
++++ b/src/repositories/auth/LocalStorageDeviceRegistrationStore.ts
+@@ -0,0 +1,34 @@
++import { getAccountSession } from '../../api_config/AccountSession';
++import { GetDeviceId } from '../../api_config/DeviceId';
++import { IDeviceRegistrationContext } from '../../domain/auth/DeviceRegistration';
++import { IDeviceRegistrationStore } from '../../usecases/RepositoryInterfaces';
++
++const PREFIX = 'avs.deviceRegistration.v1.';
++const SUCCESS = 'registered';
++
++function key(context: IDeviceRegistrationContext): string {
++    return PREFIX + encodeURIComponent(JSON.stringify([context.scope, context.userId, context.deviceId]));
++}
++
++export class LocalStorageDeviceRegistrationStore implements IDeviceRegistrationStore {
++    public getContext(): IDeviceRegistrationContext | undefined {
++        const account = getAccountSession();
++        return account ? { ...account, deviceId: GetDeviceId() } : undefined;
++    }
++
++    public isRegistered(context: IDeviceRegistrationContext): boolean {
++        try {
++            return window.localStorage.getItem(key(context)) === SUCCESS;
++        } catch {
++            return false;
++        }
++    }
++
++    public markRegistered(context: IDeviceRegistrationContext): void {
++        try {
++            window.localStorage.setItem(key(context), SUCCESS);
++        } catch {
++            // Storage is optional: registration succeeded, but later playback must retry.
++        }
++    }
++}
+diff --git a/src/repositories/auth/AccountSession.test.ts b/src/repositories/auth/AccountSession.test.ts
+new file mode 100644
+index 0000000..4ef2a6e
+--- /dev/null
++++ b/src/repositories/auth/AccountSession.test.ts
+@@ -0,0 +1,103 @@
++import { AuthRepository } from './AuthRepository';
++import { IAuthService } from '../ServiceInterfaces';
++import { AvsApiConfig } from '../../api_config/AvsApiConfig';
++import { clearAccountSession, getAccountSession } from '../../api_config/AccountSession';
++
++function profile(userId?: unknown) {
++    return { resultCode: 'OK', resultObj: { profile: { profileData: { userId, userProfileData: {} } } } };
++}
++
++function setup() {
++    const service = {
++        fetchProfile: jest.fn<Promise<unknown>, []>().mockResolvedValue(profile(101)),
++        login: jest.fn().mockResolvedValue({ resultCode: 'OK' }),
++        logout: jest.fn().mockResolvedValue(undefined),
++    };
++    return { service, repository: new AuthRepository(service as unknown as IAuthService) };
++}
++
++beforeEach(() => {
++    clearAccountSession();
++    AvsApiConfig.registeredSetup('/api', 'tenant', '1.6', 'ENG', 'CHROME_HTML5');
++});
++
++it('restores the backend account ID from the existing profile probe after reload', async () => {
++    const { repository } = setup();
++    expect(await repository.checkSession()).toBe(true);
++    expect(getAccountSession()?.userId).toBe('101');
++});
++
++it('learns the backend account ID from the existing profile request after login', async () => {
++    const { repository } = setup();
++    await repository.login({ username: 'test-user', password: 'test-only' });
++    expect(getAccountSession()).toBeUndefined();
++    await repository.fetchProfile();
++    expect(getAccountSession()?.userId).toBe('101');
++});
++
++it('supports the direct profile envelope', async () => {
++    const { repository, service } = setup();
++    service.fetchProfile.mockResolvedValue({ resultCode: 'OK', resultObj: { userId: 'account-2' } });
++    await repository.checkSession();
++    expect(getAccountSession()?.userId).toBe('account-2');
++});
++
++it('clears the previous identity when another login starts, even if login fails', async () => {
++    const { repository, service } = setup();
++    await repository.checkSession();
++    service.login.mockResolvedValue({ resultCode: 'KO' });
++    expect(await repository.login({ username: 'other-user', password: 'test-only' })).toEqual({ success: false });
++    expect(getAccountSession()).toBeUndefined();
++});
++
++it.each([undefined, '', '  ', 0, -1, {}, NaN])(
++    'does not infer identity from missing or invalid userId %p',
++    async (id) => {
++        const { repository, service } = setup();
++        await repository.checkSession();
++        service.fetchProfile.mockResolvedValue(profile(id));
++        expect(await repository.checkSession()).toBe(true);
++        expect(getAccountSession()).toBeUndefined();
++    }
++);
++
++it('drops active identity when session restore fails', async () => {
++    const { repository, service } = setup();
++    await repository.checkSession();
++    service.fetchProfile.mockRejectedValue(new Error('unauthenticated'));
++    expect(await repository.checkSession()).toBe(false);
++    expect(getAccountSession()).toBeUndefined();
++});
++
++it('does not restore an old account from a profile request that finishes after logout', async () => {
++    const { repository, service } = setup();
++    let finish!: (value: ReturnType<typeof profile>) => void;
++    service.fetchProfile.mockImplementationOnce(
++        () =>
++            new Promise((resolve) => {
++                finish = resolve;
++            })
++    );
++    const pending = repository.fetchProfile();
++    await repository.logout();
++    finish(profile(101));
++    await pending;
++    expect(getAccountSession()).toBeUndefined();
++});
++
++it('does not let an older session probe overwrite a newer account', async () => {
++    const { repository, service } = setup();
++    let finish!: (value: ReturnType<typeof profile>) => void;
++    service.fetchProfile.mockImplementationOnce(
++        () =>
++            new Promise((resolve) => {
++                finish = resolve;
++            })
++    );
++    const oldProbe = repository.checkSession();
++    service.fetchProfile.mockResolvedValueOnce(profile(202));
++    await repository.checkSession();
++    finish(profile(101));
++    await oldProbe;
++    expect(getAccountSession()?.userId).toBe('202');
++});
+diff --git a/docs/device-registration.md b/docs/device-registration.md
+new file mode 100644
+index 0000000..8dcfd6e
+--- /dev/null
++++ b/docs/device-registration.md
+@@ -0,0 +1,65 @@
++# Device registration on playback
++
++The device ID remains the existing `avs.accountDeviceId` installation ID. Login,
++device registration and playback continue to send that same ID.
++
++The frontend saves successful registrations under separate local-storage keys:
++`avs.deviceRegistration.v1.` followed by the URL-encoded JSON tuple
++`[scope, userId, deviceId]`. The value must be exactly `registered`.
++
++The scope includes the API base, backend environment fingerprint, tenant, region
++and platform. It excludes locale and the anonymous/registered cluster. The build
++wrapper fingerprints the development proxy target without exposing its server-only
++URL in the client bundle.
++
++Account identity comes from the existing authenticated `USER/PROFILE` response:
++`resultObj.profile.profileData.userId` (or `resultObj.userId` for the direct envelope).
++Session restore and profile loading update the active identity in memory. Login
++attempts and logout clear only that active identity; they never delete successful
++registration records. Late profile responses from an older session are ignored.
++
++On playback, the registration use case skips the API only when the current account,
++scope and device have a saved successful record. The existing repository validates
++`resultCode: "OK"` before a success is persisted. Missing identity, unavailable
++storage and malformed markers cause registration to be attempted. Failed requests
++remain retryable on later playback. Registration remains best-effort and does not
++block playback. Concurrent requests are not deduplicated in this change.
++
++## Verification on devices
++
++1. Sign in and start playback: expect one `POST /USER/DEVICES/{deviceId}`, followed
++   by a saved registration marker after an `OK` response.
++2. Switch episodes/content, then restart the app: expect no further registration
++   requests for that account and device after identity is restored.
++3. Log out: confirm the device ID and all registration markers remain saved.
++4. Sign in with another account: its first playback registers independently.
++5. Return to the first account: its saved registration is reused.
++6. Fail the registration request: no marker should be saved; later playback retries.
++
++The local marker records past success, not authoritative server state. Reuse across
++logout/account switching assumes the backend preserves the registration; it must
++be checked against the deployed backend. This change does not invent an expiry or
++backend error code for invalidating registrations. TV runtime verification remains
++a manual check, especially local-storage persistence across app restarts.
++
++## Live web verification — 11 December 2026
++
++Tested in Chrome against LINDEMARC using **A Chaotic Catastrophe**
++(`GROUP_OF_BUNDLES/1700001489`). Sign-out was performed by clearing all cookies for
++localhost and reloading, while preserving local storage. The app returned to
++"Sign In" after each cookie removal.
++
++| Scenario                                 | Registration requests          | Playback result                                                    |
++| ---------------------------------------- | ------------------------------ | ------------------------------------------------------------------ |
++| Alex signs in again after cookie removal | 0                              | Playback progressed                                                |
++| Switch to Anna; first playback           | 1, response `resultCode: "OK"` | Playback progressed; episode 2 played without another registration |
++| Remove Anna's cookies and return to Alex | 0                              | Playback progressed; episode 2 played without another registration |
++
++Both accounts retained separate `registered` markers using their backend user IDs
++and the same installation device ID. No device ID or registration markers were
++deleted during the account switches. Playback was stopped after verification and
++the app was left on the test series, signed in as Alex.
++
++This verifies sign-out through cookie removal. It does not exercise
++`DELETE /USER/SESSIONS` with `logoutDevice: true`; backend registration retention
++after that endpoint remains a separate check. No temporary logout UI was added.
